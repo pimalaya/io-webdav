@@ -39,14 +39,16 @@
 //!   `google@pimalaya.org`, the Pimalaya test user.
 //! - CalDAV acts as the service account itself, inside its own primary
 //!   calendar, with the full `https://www.googleapis.com/auth/calendar` scope,
-//!   which a service account gets for itself without any delegation.
+//!   which a service account gets for itself without any delegation. Writes
+//!   so land in a calendar of its own, never in the test user's.
 //!
-//! Not covered: CalDAV as a delegated user. The Pimalaya delegation grants the
-//! narrowed `calendar.events`, `calendar.calendarlist.readonly` and
-//! `calendar.calendars` scopes only, and Google's CalDAV server answers a
-//! token of these with a 403 `insufficientPermissions` from the principal
-//! discovery on. Granting the full `calendar` scope to the delegation would
-//! bring that case back.
+//! CalDAV writes need the full `calendar` scope: `calendar.readonly` reads but
+//! is refused PUT and DELETE, and `calendar.events`, `calendar.calendars`,
+//! `calendar.calendarlist` and `calendar.acls` are each answered 403
+//! `insufficientPermissions` from the principal discovery on. The Pimalaya
+//! delegation grants `calendar` too, so CalDAV as a delegated user works
+//! (calendula's live suite reads that way), but this suite stays on the
+//! service account's own calendar.
 //!
 //! Google deviates from the RFCs in a few places the tests work around:
 //!
