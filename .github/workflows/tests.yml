@@ -47,7 +47,7 @@ jobs:
           extraPullNames: nix-community
       - run: nix develop -c cargo test --test fastmail -- --ignored
         env:
-          RUST_LOG: trace
+          RUST_LOG: debug
           FASTMAIL_EMAIL: ${{ secrets.FASTMAIL_EMAIL }}
           FASTMAIL_APP_PASSWORD: ${{ secrets.FASTMAIL_APP_PASSWORD }}
 
@@ -66,7 +66,7 @@ jobs:
       - run: ./tests/radicale.sh
       - run: nix develop -c cargo test --test radicale -- --ignored
         env:
-          RUST_LOG: trace
+          RUST_LOG: debug
 
   stalwart-tests:
     runs-on: ubuntu-latest
@@ -83,7 +83,7 @@ jobs:
       - run: ./tests/stalwart.sh
       - run: nix develop -c cargo test --test stalwart -- --ignored
         env:
-          RUST_LOG: trace
+          RUST_LOG: debug
 
   google-tests:
     if: github.repository == 'pimalaya/io-webdav' && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
@@ -100,5 +100,5 @@ jobs:
           extraPullNames: nix-community
       - run: nix develop -c cargo test --test google -- --ignored
         env:
-          RUST_LOG: trace
+          RUST_LOG: debug
           GOOGLE_SERVICE_ACCOUNT_KEY: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_KEY }}
