@@ -1,9 +1,9 @@
 //! List the calendars of a CalDAV account via the std-blocking
 //! [`WebdavClientStd`].
 //!
-//! Requires one of the TLS feature flags (`rustls-ring`, `rustls-aws` or
-//! `native-tls`) so the client can open `https://` URLs end-to-end via
-//! [`pimalaya_stream`].
+//! The crate picks no TLS provider: this example takes pimalaya-stream's
+//! `rustls-ring` through the dev-dependencies, so the client opens `https://`
+//! URLs end-to-end.
 //!
 //! # Usage
 //!
@@ -17,7 +17,8 @@
 use std::env;
 
 use io_http::rfc7617::basic::HttpAuthBasic;
-use io_webdav::{client::WebdavClientStd, rfc4918::WebdavAuth};
+use io_webdav::client::{WebdavClient, WebdavClientStd};
+use secrecy::SecretString;
 use url::Url;
 
 fn main() {
@@ -30,12 +31,12 @@ fn main() {
 
     let username = env::var("WEBDAV_USERNAME").expect("WEBDAV_USERNAME env var");
     let password = env::var("WEBDAV_PASSWORD").expect("WEBDAV_PASSWORD env var");
-    let auth = WebdavAuth::Basic(HttpAuthBasic::new(username, password));
+    let auth = HttpAuthBasic::new(username, password).to_authorization();
 
-    let mut client = WebdavClientStd::connect(&url, auth, Default::default()).unwrap();
+    let mut client = WebdavClientStd::new(url, Some(SecretString::from(auth)), Default::default());
     client.calendar_home_set().unwrap();
 
-    for calendar in client.list_calendars().unwrap() {
+    for calendar in client.calendar_list().unwrap() {
         println!("{}: {:?}", calendar.id, calendar.display_name);
     }
 }

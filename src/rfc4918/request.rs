@@ -16,10 +16,10 @@ use alloc::{
 };
 
 use io_http::rfc9110::request::HttpRequest;
-use log::trace;
+use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
-use crate::rfc4918::{WebdavAuth, emit_header, resolve};
+use crate::rfc4918::resolve;
 
 /// Fluent builder for a WebDAV HTTP request.
 #[derive(Clone, Debug)]
@@ -31,11 +31,12 @@ impl WebdavRequest {
     /// Builds a request targeting `path`, relative to `base_url`, with the
     /// given HTTP method.
     ///
-    /// Sets `Host` from `base_url`, `User-Agent` from `user_agent` and the
-    /// optional `Authorization` header from `auth`.
+    /// Sets `Host` from `base_url`, `User-Agent` from `user_agent` and, when
+    /// given, `Authorization` to `http_auth`, the whole header value (`Basic
+    /// ...` or `Bearer ...`).
     pub fn new(
         base_url: &Url,
-        auth: &WebdavAuth,
+        http_auth: Option<&SecretString>,
         user_agent: &str,
         method: &str,
         path: &str,
@@ -54,8 +55,8 @@ impl WebdavRequest {
             inner = inner.header("Host", host);
         }
 
-        if let Some(value) = emit_header(auth) {
-            inner = inner.header("Authorization", value);
+        if let Some(auth) = http_auth {
+            inner = inner.header("Authorization", auth.expose_secret());
         }
 
         inner.method = method.to_string();
@@ -64,53 +65,103 @@ impl WebdavRequest {
     }
 
     /// Builds a `GET` request.
-    pub fn get(base_url: &Url, auth: &WebdavAuth, user_agent: &str, path: &str) -> Self {
-        Self::new(base_url, auth, user_agent, "GET", path)
+    pub fn get(
+        base_url: &Url,
+        http_auth: Option<&SecretString>,
+        user_agent: &str,
+        path: &str,
+    ) -> Self {
+        Self::new(base_url, http_auth, user_agent, "GET", path)
     }
 
     /// Builds a `DELETE` request.
-    pub fn delete(base_url: &Url, auth: &WebdavAuth, user_agent: &str, path: &str) -> Self {
-        Self::new(base_url, auth, user_agent, "DELETE", path)
+    pub fn delete(
+        base_url: &Url,
+        http_auth: Option<&SecretString>,
+        user_agent: &str,
+        path: &str,
+    ) -> Self {
+        Self::new(base_url, http_auth, user_agent, "DELETE", path)
     }
 
     /// Builds a `PUT` request.
-    pub fn put(base_url: &Url, auth: &WebdavAuth, user_agent: &str, path: &str) -> Self {
-        Self::new(base_url, auth, user_agent, "PUT", path)
+    pub fn put(
+        base_url: &Url,
+        http_auth: Option<&SecretString>,
+        user_agent: &str,
+        path: &str,
+    ) -> Self {
+        Self::new(base_url, http_auth, user_agent, "PUT", path)
     }
 
     /// Builds an `OPTIONS` request.
-    pub fn options(base_url: &Url, auth: &WebdavAuth, user_agent: &str, path: &str) -> Self {
-        Self::new(base_url, auth, user_agent, "OPTIONS", path)
+    pub fn options(
+        base_url: &Url,
+        http_auth: Option<&SecretString>,
+        user_agent: &str,
+        path: &str,
+    ) -> Self {
+        Self::new(base_url, http_auth, user_agent, "OPTIONS", path)
     }
 
     /// Builds a `MKCOL` request (RFC 4918 §9.3).
-    pub fn mkcol(base_url: &Url, auth: &WebdavAuth, user_agent: &str, path: &str) -> Self {
-        Self::new(base_url, auth, user_agent, "MKCOL", path)
+    pub fn mkcol(
+        base_url: &Url,
+        http_auth: Option<&SecretString>,
+        user_agent: &str,
+        path: &str,
+    ) -> Self {
+        Self::new(base_url, http_auth, user_agent, "MKCOL", path)
     }
 
     /// Builds a `PROPFIND` request (RFC 4918 §9.1).
-    pub fn propfind(base_url: &Url, auth: &WebdavAuth, user_agent: &str, path: &str) -> Self {
-        Self::new(base_url, auth, user_agent, "PROPFIND", path)
+    pub fn propfind(
+        base_url: &Url,
+        http_auth: Option<&SecretString>,
+        user_agent: &str,
+        path: &str,
+    ) -> Self {
+        Self::new(base_url, http_auth, user_agent, "PROPFIND", path)
     }
 
     /// Builds a `PROPPATCH` request (RFC 4918 §9.2).
-    pub fn proppatch(base_url: &Url, auth: &WebdavAuth, user_agent: &str, path: &str) -> Self {
-        Self::new(base_url, auth, user_agent, "PROPPATCH", path)
+    pub fn proppatch(
+        base_url: &Url,
+        http_auth: Option<&SecretString>,
+        user_agent: &str,
+        path: &str,
+    ) -> Self {
+        Self::new(base_url, http_auth, user_agent, "PROPPATCH", path)
     }
 
     /// Builds a `REPORT` request (RFC 3253 §3.6).
-    pub fn report(base_url: &Url, auth: &WebdavAuth, user_agent: &str, path: &str) -> Self {
-        Self::new(base_url, auth, user_agent, "REPORT", path)
+    pub fn report(
+        base_url: &Url,
+        http_auth: Option<&SecretString>,
+        user_agent: &str,
+        path: &str,
+    ) -> Self {
+        Self::new(base_url, http_auth, user_agent, "REPORT", path)
     }
 
     /// Builds a `COPY` request (RFC 4918 §9.8).
-    pub fn copy(base_url: &Url, auth: &WebdavAuth, user_agent: &str, path: &str) -> Self {
-        Self::new(base_url, auth, user_agent, "COPY", path)
+    pub fn copy(
+        base_url: &Url,
+        http_auth: Option<&SecretString>,
+        user_agent: &str,
+        path: &str,
+    ) -> Self {
+        Self::new(base_url, http_auth, user_agent, "COPY", path)
     }
 
     /// Builds a `MOVE` request (RFC 4918 §9.9).
-    pub fn r#move(base_url: &Url, auth: &WebdavAuth, user_agent: &str, path: &str) -> Self {
-        Self::new(base_url, auth, user_agent, "MOVE", path)
+    pub fn r#move(
+        base_url: &Url,
+        http_auth: Option<&SecretString>,
+        user_agent: &str,
+        path: &str,
+    ) -> Self {
+        Self::new(base_url, http_auth, user_agent, "MOVE", path)
     }
 
     /// Sets the `Depth` header (RFC 4918 §10.2).
@@ -168,13 +219,10 @@ impl WebdavRequest {
     /// Finalizes the request with the given body and returns the underlying
     /// [`HttpRequest`], ready for [`crate::rfc4918::send`].
     ///
-    /// Trace-logs the body, which io-http cannot do: a WebDAV body is always
-    /// UTF-8 text (XML, iCalendar or vCard), a content type only this crate
-    /// knows.
+    /// The body is never logged, at any level. A response body is: the
+    /// multistatus a `PROPFIND`, a `PROPPATCH` or a `REPORT` answers is traced
+    /// whole, the calendar and address data a `REPORT` returns included.
     pub fn body(mut self, body: Vec<u8>) -> HttpRequest {
-        if !body.is_empty() {
-            trace!("request body: {}", String::from_utf8_lossy(&body));
-        }
         self.inner = self.inner.body(body);
         self.inner
     }
@@ -196,10 +244,10 @@ fn entity_tag(etag: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use io_http::rfc7617::basic::HttpAuthBasic;
+    use secrecy::SecretString;
     use url::Url;
 
-    use crate::rfc4918::{WebdavAuth, request::*};
+    use crate::rfc4918::request::*;
 
     fn base() -> Url {
         Url::parse("https://dav.example.org/dav/").unwrap()
@@ -207,36 +255,48 @@ mod tests {
 
     #[test]
     fn empty_path_returns_base() {
-        let req = WebdavRequest::propfind(&base(), &WebdavAuth::None, "io-webdav/test", "");
+        let req = WebdavRequest::propfind(&base(), None, "io-webdav/test", "");
         let request = req.body(Vec::new());
         assert_eq!(request.url.as_str(), "https://dav.example.org/dav/");
     }
 
     #[test]
     fn absolute_path_replaces() {
-        let req =
-            WebdavRequest::propfind(&base(), &WebdavAuth::None, "io-webdav/test", "/principals/");
+        let req = WebdavRequest::propfind(&base(), None, "io-webdav/test", "/principals/");
         let request = req.body(Vec::new());
         assert_eq!(request.url.as_str(), "https://dav.example.org/principals/");
     }
 
     #[test]
     fn relative_path_appends() {
-        let req = WebdavRequest::propfind(&base(), &WebdavAuth::None, "io-webdav/test", "personal");
+        let req = WebdavRequest::propfind(&base(), None, "io-webdav/test", "personal");
         let request = req.body(Vec::new());
         assert_eq!(request.url.as_str(), "https://dav.example.org/dav/personal");
     }
 
     #[test]
     fn auth_basic_emits_header() {
-        let auth = WebdavAuth::Basic(HttpAuthBasic::new("alice", "secret"));
-        let req = WebdavRequest::get(&base(), &auth, "io-webdav/test", "");
+        let auth = SecretString::from("Basic YWxpY2U6c2VjcmV0");
+        let req = WebdavRequest::get(&base(), Some(&auth), "io-webdav/test", "");
         let request = req.body(Vec::new());
-        assert!(
-            request
-                .headers
-                .iter()
-                .any(|(name, value)| name == "Authorization" && value.starts_with("Basic "))
+        let auth = request
+            .headers
+            .iter()
+            .find(|(name, _)| name == "Authorization");
+        assert_eq!(
+            auth.map(|(_, value)| value.as_str()),
+            Some("Basic YWxpY2U6c2VjcmV0")
         );
+    }
+
+    #[test]
+    fn none_emits_nothing() {
+        let req = WebdavRequest::get(&base(), None, "io-webdav/test", "");
+        let request = req.body(Vec::new());
+        let auth = request
+            .headers
+            .iter()
+            .find(|(name, _)| name == "Authorization");
+        assert!(auth.is_none(), "{:?}", request.headers);
     }
 }

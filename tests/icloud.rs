@@ -27,14 +27,8 @@
 //! `p52-caldav.icloud.com`). The shared helper keeps only the discovered path
 //! and replays it against the generic host, which iCloud routes to the right
 //! partition by credential. If a future iCloud change starts requiring the
-//! partition host outright, swap the base URL for the advertised one (or
-//! reconnect via `WebdavClientStd::set_stream`).
-
-#![cfg(any(
-    feature = "rustls-ring",
-    feature = "rustls-aws",
-    feature = "native-tls"
-))]
+//! partition host outright, swap the base URL for the advertised one, the
+//! client opening its connection there itself.
 
 mod common;
 
@@ -52,7 +46,7 @@ fn caldav() {
 
     common::live::caldav_items(
         "https://caldav.icloud.com/",
-        common::basic_auth(&email, &password),
+        Some(common::basic_auth(&email, &password)),
         &calendar_id,
     );
 }
@@ -67,7 +61,7 @@ fn carddav() {
 
     common::live::carddav_cards(
         "https://contacts.icloud.com/",
-        common::basic_auth(&email, &password),
+        Some(common::basic_auth(&email, &password)),
         &addressbook_id,
         CarddavCardsChecks {
             sync: true,

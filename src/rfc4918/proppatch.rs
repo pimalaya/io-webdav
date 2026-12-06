@@ -4,72 +4,53 @@
 //!
 //! Sets each `(property, value)` pair against `path` and removes each property
 //! listed for removal; the request body is generated from the two lists. The
-//! multistatus body is not surfaced.
+//! multistatus body comes back parsed, beside the names of the properties the
+//! request carried.
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "std")]
+//! # fn main() {
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4918::{DISPLAYNAME, WebdavPropValue, WebdavAuth, proppatch::WebdavProppatch},
+//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     rfc4918::{DISPLAYNAME, WebdavPropValue, proppatch::webdav_proppatch},
 //! };
 //! use url::Url;
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
 //! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let set = [(DISPLAYNAME, WebdavPropValue::Text("Renamed"))];
-//! let mut coroutine =
-//!     WebdavProppatch::new(&base_url, &auth, "io-webdav", "/dav/collection/", &set, &[]);
-//! let mut arg = None;
+//! let opts = Default::default();
+//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
 //!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(out)) => {
-//!             // Each refused property is listed under `failures`, and
-//!             // `requested` is what the request asked to change.
-//!             println!("{:?}", out.multistatus.responses);
-//!             break;
-//!         }
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! }
+//! let set = [(DISPLAYNAME, WebdavPropValue::Text("Work"))];
+//! let path = "/dav/calendars/work/";
+//! let coroutine = webdav_proppatch(
+//!     IO, &base_url, None, "io-webdav", path, &set, &[],
+//! );
+//! let ok = client.run(coroutine).unwrap();
+//!
+//! println!("{:?}", ok.multistatus);
+//! # }
+//! # #[cfg(not(feature = "std"))]
+//! # fn main() {}
 //! ```
-
-use core::mem;
 
 use alloc::vec::Vec;
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use log::trace;
+use secrecy::SecretString;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    rfc4918::{
-        WebdavAuth, WebdavMultistatus, WebdavPropValue, WebdavProperty, body_text,
-        parse_multistatus, proppatch_body,
-        request::WebdavRequest,
-        send::{WebdavSendError, WebdavSendRaw},
-    },
-    webdav_try,
+use crate::rfc4918::{
+    WebdavMultistatus, WebdavPropValue, WebdavProperty, body_text, parse_multistatus,
+    proppatch_body,
+    request::WebdavRequest,
+    send::{WebdavSendError, webdav_send},
 };
 
-/// Outcome of a successful [`WebdavProppatch`] resume.
+/// Outcome of a successful [`webdav_proppatch`].
 #[derive(Clone, Debug, Default)]
 pub struct WebdavProppatchOk {
     /// The parsed multistatus.
@@ -82,64 +63,34 @@ pub struct WebdavProppatchOk {
     pub requested: Vec<&'static str>,
 }
 
-/// Coroutine that runs a `PROPPATCH`.
-#[derive(Debug)]
-pub struct WebdavProppatch {
-    requested: Vec<&'static str>,
-    state: State,
-}
+/// Runs a `PROPPATCH` setting each `(property, value)` pair against `path`
+/// and removing each property in `remove`.
+pub async fn webdav_proppatch<V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    path: &str,
+    set: &[(WebdavProperty, WebdavPropValue<'_>)],
+    remove: &[WebdavProperty],
+) -> Result<WebdavProppatchOk, WebdavSendError> {
+    let requested = set
+        .iter()
+        .map(|(prop, _)| prop.local)
+        .chain(remove.iter().map(|prop| prop.local))
+        .collect();
 
-impl WebdavProppatch {
-    /// Builds a new `PROPPATCH` coroutine setting each `(property, value)` pair
-    /// against `path` and removing each property in `remove`.
-    pub fn new(
-        base_url: &Url,
-        auth: &WebdavAuth,
-        user_agent: &str,
-        path: &str,
-        set: &[(WebdavProperty, WebdavPropValue<'_>)],
-        remove: &[WebdavProperty],
-    ) -> Self {
-        let requested = set
-            .iter()
-            .map(|(prop, _)| prop.local)
-            .chain(remove.iter().map(|prop| prop.local))
-            .collect();
-        let request = WebdavRequest::proppatch(base_url, auth, user_agent, path)
-            .content_type_xml()
-            .body(proppatch_body(set, remove));
-        Self {
-            requested,
-            state: State::Send(WebdavSendRaw::new(request)),
-        }
-    }
-}
+    let request = WebdavRequest::proppatch(base_url, http_auth, user_agent, path)
+        .content_type_xml()
+        .body(proppatch_body(set, remove));
 
-impl WebdavCoroutine for WebdavProppatch {
-    type Yield = WebdavYield;
-    type Return = Result<WebdavProppatchOk, WebdavSendError>;
+    let ok = webdav_send(io, request).await?;
+    let xml = body_text(&ok.body);
+    trace!("response body: {xml}");
+    let multistatus = parse_multistatus(&xml)?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::Send(send) => {
-                let ok = webdav_try!(send, arg);
-                let xml = body_text(&ok.body);
-                trace!("response body: {xml}");
-                let multistatus = match parse_multistatus(&xml) {
-                    Ok(multistatus) => multistatus,
-                    Err(err) => return WebdavCoroutineState::Complete(Err(err.into())),
-                };
-                WebdavCoroutineState::Complete(Ok(WebdavProppatchOk {
-                    multistatus,
-                    requested: mem::take(&mut self.requested),
-                }))
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    Send(WebdavSendRaw),
+    Ok(WebdavProppatchOk {
+        multistatus,
+        requested,
+    })
 }

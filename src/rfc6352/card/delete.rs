@@ -14,103 +14,54 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "std")]
+//! # fn main() {
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4918::WebdavAuth,
-//!     rfc6352::card::delete::CarddavCardDelete,
+//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     rfc6352::card::delete::carddav_card_delete,
 //! };
 //! use url::Url;
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
 //! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let mut coroutine = CarddavCardDelete::new(
-//!     &base_url,
-//!     &auth,
-//!     "io-webdav",
-//!     "/dav/addressbooks/contacts/",
-//!     "alice",
-//!     None,
-//! );
-//! let mut arg = None;
+//! let opts = Default::default();
+//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
 //!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(_)) => break,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! }
+//! let addressbook = "/dav/addressbooks/alice/family/";
+//! let delete = carddav_card_delete(
+//!     IO, &base_url, None, "io-webdav", addressbook, "card-1.vcf", None,
+//! );
+//! client.run(delete).unwrap();
+//! # }
+//! # #[cfg(not(feature = "std"))]
+//! # fn main() {}
 //! ```
 
 use alloc::vec::Vec;
 
-use log::trace;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
+use secrecy::SecretString;
 use url::Url;
 
 use crate::{
-    coroutine::*,
     rfc4918::{
-        WebdavAuth,
-        delete::WebdavDelete,
+        delete::webdav_delete,
         send::{WebdavSendError, WebdavSendOk},
     },
     rfc6352::card::join_path,
 };
 
-/// Coroutine that deletes a card.
-#[derive(Debug)]
-pub struct CarddavCardDelete {
-    state: State,
-}
-
-impl CarddavCardDelete {
-    /// Builds a new `delete-card` coroutine. `id` is the resource id, as a
-    /// listing returns it (`CarddavCardRef::id`).
-    pub fn new(
-        base_url: &Url,
-        auth: &WebdavAuth,
-        user_agent: &str,
-        addressbook_path: &str,
-        id: &str,
-        if_match: Option<&str>,
-    ) -> Self {
-        let path = join_path(addressbook_path, id);
-        Self {
-            state: State::WebdavDelete(WebdavDelete::new(
-                base_url, auth, user_agent, &path, if_match,
-            )),
-        }
-    }
-}
-
-impl WebdavCoroutine for CarddavCardDelete {
-    type Yield = WebdavYield;
-    type Return = Result<WebdavSendOk<Vec<u8>>, WebdavSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::WebdavDelete(delete) => delete.resume(arg),
-        }
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    WebdavDelete(WebdavDelete),
+/// Deletes the card `id`, the resource id as a listing returns it
+/// (`CarddavCardRef::id`), gated on `if_match` when given.
+pub async fn carddav_card_delete<V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    addressbook_path: &str,
+    id: &str,
+    if_match: Option<&str>,
+) -> Result<WebdavSendOk<Vec<u8>>, WebdavSendError> {
+    let path = join_path(addressbook_path, id);
+    webdav_delete(io, base_url, http_auth, user_agent, &path, if_match).await
 }

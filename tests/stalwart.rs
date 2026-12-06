@@ -15,12 +15,6 @@
 //! not a resource: discovery targets the per-type root, which resolves the
 //! shared principal.
 
-#![cfg(any(
-    feature = "rustls-ring",
-    feature = "rustls-aws",
-    feature = "native-tls"
-))]
-
 mod common;
 
 const CALDAV_BASE_URL: &str = "http://localhost:8080/dav/cal/";
@@ -32,7 +26,10 @@ const CARDDAV_BASE_URL: &str = "http://localhost:8080/dav/card/";
 fn caldav() {
     common::live::caldav(
         CALDAV_BASE_URL,
-        common::basic_auth("test@pimalaya.org", "P!malaya-test-2026"),
+        Some(common::basic_auth(
+            "test@pimalaya.org",
+            "P!malaya-test-2026",
+        )),
     );
 }
 
@@ -42,6 +39,9 @@ fn caldav() {
 fn carddav() {
     common::live::carddav(
         CARDDAV_BASE_URL,
-        common::basic_auth("test@pimalaya.org", "P!malaya-test-2026"),
+        Some(common::basic_auth(
+            "test@pimalaya.org",
+            "P!malaya-test-2026",
+        )),
     );
 }

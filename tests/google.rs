@@ -68,27 +68,21 @@
 //! - CardDAV rewrites the vCard `UID` to its own id, so the UID query uses
 //!   the UID read back from the server.
 
-#![cfg(any(
-    feature = "rustls-ring",
-    feature = "rustls-aws",
-    feature = "native-tls"
-))]
-
 mod common;
 
 use std::{borrow::Cow, env, fs, time::Duration};
 
 use common::live::CarddavCardsChecks;
-use io_webdav::client::WebdavClientStd;
+use io_webdav::client::{WebdavClient, WebdavClientStd};
 
 use io_oauth::{
-    client::Oauth20ClientStd,
+    client::{Oauth20Client, Oauth20ClientStd},
     rfc7523::{
         assertion::{Oauth20JwtBearerClaims, Oauth20JwtBearerKey},
         auth_grant::Oauth20JwtBearerGrantRequestParams,
     },
 };
-use pimalaya_stream::tls::Tls;
+use pimalaya_stream::net::NetHost;
 use secrecy::ExposeSecret;
 use serde::Deserialize;
 use url::Url;
@@ -113,7 +107,7 @@ fn caldav() {
 
     common::live::caldav_items(
         "https://apidata.googleusercontent.com/caldav/v2/",
-        common::bearer_auth(&token(None, &CALDAV_SCOPES)),
+        Some(common::bearer_auth(&token(None, &CALDAV_SCOPES))),
         &calendar_id,
     );
 }
@@ -142,11 +136,11 @@ fn caldav_secondary_calendars() {
 
     let base = Url::parse("https://apidata.googleusercontent.com/caldav/v2/").unwrap();
     let auth = common::bearer_auth(&token(None, &CALDAV_SCOPES));
-    let mut client = WebdavClientStd::connect(&base, auth, Default::default()).expect("connect");
+    let mut client = WebdavClientStd::new(base.clone(), Some(auth), Default::default());
     client.current_user_principal().expect("principal");
     client.calendar_home_set().expect("home set");
 
-    let calendars = client.list_calendars().expect("list calendars");
+    let calendars = client.calendar_list().expect("list calendars");
     let find = |id: &str| {
         calendars
             .iter()
@@ -171,29 +165,29 @@ fn caldav_secondary_calendars() {
          SUMMARY:io-webdav secondary\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
     );
     let created = client
-        .create_item(&source.id, &format!("{uid}.ics"), ics.into_bytes())
+        .item_create(&source.id, &format!("{uid}.ics"), ics.into_bytes())
         .expect("create event in the secondary calendar");
-    let read = client.read_item(&source.id, &created.id);
+    let read = client.item_read(&source.id, &created.id);
     assert!(
         read.is_ok(),
         "event not found where it was written: {read:?}"
     );
 
-    let moved = client.move_item(&source.id, &created.id, &target.id, None);
+    let moved = client.item_move(&source.id, &created.id, &target.id, None);
     eprintln!("move: {moved:?}");
     if moved.is_ok() {
         eprintln!(
             "after move, target read: {:?}",
-            client.read_item(&target.id, &created.id).map(|_| ())
+            client.item_read(&target.id, &created.id).map(|_| ())
         );
         eprintln!(
             "after move, source read: {:?}",
-            client.read_item(&source.id, &created.id).map(|_| ())
+            client.item_read(&source.id, &created.id).map(|_| ())
         );
     }
 
     for calendar in [&source, &target] {
-        let _ = client.delete_item(&calendar.id, &created.id, None);
+        let _ = client.item_delete(&calendar.id, &created.id, None);
     }
 }
 
@@ -211,7 +205,7 @@ fn carddav() {
     // If-Match update instead of refusing it with 412.
     common::live::carddav_cards(
         base.as_str(),
-        common::bearer_auth(&token),
+        Some(common::bearer_auth(&token)),
         &addressbook_id,
         CarddavCardsChecks {
             sync: false,
@@ -286,8 +280,7 @@ fn mint_token(key: &str, subject: Option<&str>, scopes: &[&str]) -> String {
     let token_uri: Url = key.token_uri.parse().expect("the token URI is a valid URL");
 
     let mut client =
-        Oauth20ClientStd::connect(token_uri, &Tls::default(), key.client_email.as_str())
-            .expect("connect to the token endpoint");
+        Oauth20ClientStd::new(NetHost::default(), token_uri, key.client_email.as_str());
 
     let claims = Oauth20JwtBearerClaims {
         iss: key.client_email.as_str().into(),
@@ -299,7 +292,7 @@ fn mint_token(key: &str, subject: Option<&str>, scopes: &[&str]) -> String {
     // NOTE: iat and exp come from the clock here, in the std client; the
     // coroutine layer underneath stays clock-free.
     let assertion = client
-        .sign_jwt_bearer_assertion(&signer, claims, None, Duration::from_secs(600))
+        .jwt_bearer_assertion_sign(&signer, claims, None, Duration::from_secs(600))
         .expect("sign the assertion");
 
     let params = Oauth20JwtBearerGrantRequestParams {
@@ -308,7 +301,7 @@ fn mint_token(key: &str, subject: Option<&str>, scopes: &[&str]) -> String {
     };
 
     let response = client
-        .request_jwt_bearer_grant(params)
+        .jwt_bearer_grant_request(params)
         .expect("trade the assertion for an access token");
 
     match response {

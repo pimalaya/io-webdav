@@ -12,12 +12,6 @@
 //! The bootstrap script runs Radicale in a container with a single htpasswd
 //! user (`test` / `test`) over plain HTTP on host port 5232.
 
-#![cfg(any(
-    feature = "rustls-ring",
-    feature = "rustls-aws",
-    feature = "native-tls"
-))]
-
 use std::sync::{Mutex, MutexGuard};
 
 mod common;
@@ -41,15 +35,15 @@ fn alone() -> MutexGuard<'static, ()> {
 #[ignore = "requires a running Radicale instance on localhost:5232 and --ignored"]
 fn caldav() {
     let _alone = alone();
-    common::live::caldav(&base_url(), common::basic_auth("test", "test"));
+    common::live::caldav(&base_url(), Some(common::basic_auth("test", "test")));
 }
 
-/// An item moved between two calendars, on a client reconnecting itself.
+/// An item moved between two calendars, on a client reopening its connection.
 #[test]
 #[ignore = "requires a running Radicale instance on localhost:5232 and --ignored"]
 fn caldav_move() {
     let _alone = alone();
-    common::live::caldav_move(&base_url(), common::basic_auth("test", "test"));
+    common::live::caldav_move(&base_url(), Some(common::basic_auth("test", "test")));
 }
 
 /// Full CardDAV addressbook/card CRUD against Radicale.
@@ -57,5 +51,5 @@ fn caldav_move() {
 #[ignore = "requires a running Radicale instance on localhost:5232 and --ignored"]
 fn carddav() {
     let _alone = alone();
-    common::live::carddav(&base_url(), common::basic_auth("test", "test"));
+    common::live::carddav(&base_url(), Some(common::basic_auth("test", "test")));
 }

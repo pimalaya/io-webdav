@@ -6,26 +6,33 @@
 
 mod common;
 
+use std::{future::Future, sync::OnceLock};
+
 use common::*;
 use io_webdav::{
-    rfc4918::{GETETAG, WebdavAuth, send::WebdavSendError},
+    rfc4918::{GETETAG, send::WebdavSendError},
     rfc6578::sync_collection::{
-        WebdavSyncCollection, WebdavSyncCollectionError, WebdavSyncCollectionOptions,
+        WebdavSyncCollectionError, WebdavSyncCollectionOptions, WebdavSyncDelta,
+        webdav_sync_collection,
     },
 };
 use url::Url;
 
 const UA: &str = "io-webdav/test";
 
-fn base() -> Url {
-    Url::parse("https://dav.example.org/").unwrap()
+/// The base URL the suite addresses, living as long as the coroutines
+/// borrowing it.
+fn base() -> &'static Url {
+    static BASE: OnceLock<Url> = OnceLock::new();
+    BASE.get_or_init(|| Url::parse("https://dav.example.org/").unwrap())
 }
 
 #[test]
 fn initial_sync_sorts_the_delta_rows() {
-    let mut sync = WebdavSyncCollection::new(
-        &base(),
-        &WebdavAuth::None,
+    let sync = webdav_sync_collection(
+        IO,
+        base(),
+        None,
         UA,
         "/dav/books/contacts/",
         None,
@@ -56,7 +63,7 @@ fn initial_sync_sorts_the_delta_rows() {
       <d:sync-token>http://example.org/ns/sync/42</d:sync-token>
     </d:multistatus>"#;
 
-    let (request, ret) = expect_exchange(&mut sync, &multistatus_response(xml));
+    let (request, ret) = exchange(sync, &multistatus_response(xml));
     assert!(request.starts_with("report /dav/books/contacts/ http/1.1\r\n"));
     assert!(request.contains("depth: 0\r\n"));
     assert!(request.contains("<d:sync-token/><d:sync-level>1</d:sync-level>"));
@@ -78,9 +85,10 @@ fn initial_sync_sorts_the_delta_rows() {
 
 #[test]
 fn incremental_sync_carries_the_request_token() {
-    let mut sync = WebdavSyncCollection::new(
-        &base(),
-        &WebdavAuth::None,
+    let sync = webdav_sync_collection(
+        IO,
+        base(),
+        None,
         UA,
         "/dav/books/contacts/",
         Some("http://example.org/ns/sync/42"),
@@ -89,7 +97,7 @@ fn incremental_sync_carries_the_request_token() {
     );
 
     let reply = multistatus_response("<d:multistatus xmlns:d=\"DAV:\"/>");
-    let (request, ret) = expect_exchange(&mut sync, &reply);
+    let (request, ret) = exchange(sync, &reply);
     assert!(request.contains("<d:sync-token>http://example.org/ns/sync/42</d:sync-token>"));
 
     let delta = ret.unwrap();
@@ -100,9 +108,10 @@ fn incremental_sync_carries_the_request_token() {
 
 #[test]
 fn rejected_token_maps_to_invalid_sync_token() {
-    let mut sync = WebdavSyncCollection::new(
-        &base(),
-        &WebdavAuth::None,
+    let sync = webdav_sync_collection(
+        IO,
+        base(),
+        None,
         UA,
         "/dav/books/contacts/",
         Some("stale"),
@@ -111,7 +120,7 @@ fn rejected_token_maps_to_invalid_sync_token() {
     );
 
     let body = r#"<d:error xmlns:d="DAV:"><d:valid-sync-token/></d:error>"#;
-    let (_, ret) = expect_exchange(&mut sync, &http_response("403 Forbidden", &[], body));
+    let (_, ret) = exchange(sync, &http_response("403 Forbidden", &[], body));
     assert!(matches!(
         ret.unwrap_err(),
         WebdavSyncCollectionError::InvalidSyncToken
@@ -120,10 +129,10 @@ fn rejected_token_maps_to_invalid_sync_token() {
 
 #[test]
 fn a_rejected_token_is_matched_whatever_the_status() {
-    let mut sync = enumerate(Some("stale"), false);
+    let sync = enumerate(Some("stale"), false);
 
     let body = r#"<d:error xmlns:d="DAV:"><d:valid-sync-token/></d:error>"#;
-    let (_, ret) = expect_exchange(&mut sync, &http_response("409 Conflict", &[], body));
+    let (_, ret) = exchange(sync, &http_response("409 Conflict", &[], body));
 
     let err = ret.unwrap_err();
     assert!(
@@ -134,13 +143,13 @@ fn a_rejected_token_is_matched_whatever_the_status() {
 
 #[test]
 fn a_refusal_quoting_the_token_precondition_is_not_a_rejected_token() {
-    let mut sync = enumerate(Some("token"), false);
+    let sync = enumerate(Some("token"), false);
 
     let body = r#"<d:error xmlns:d="DAV:">
       <d:need-privileges/>
       <d:responsedescription>no valid-sync-token for you</d:responsedescription>
     </d:error>"#;
-    let (_, ret) = expect_exchange(&mut sync, &http_response("403 Forbidden", &[], body));
+    let (_, ret) = exchange(sync, &http_response("403 Forbidden", &[], body));
 
     let err = ret.unwrap_err();
     assert!(
@@ -154,9 +163,10 @@ fn a_refusal_quoting_the_token_precondition_is_not_a_rejected_token() {
 
 #[test]
 fn other_failures_pass_through_as_send_errors() {
-    let mut sync = WebdavSyncCollection::new(
-        &base(),
-        &WebdavAuth::None,
+    let sync = webdav_sync_collection(
+        IO,
+        base(),
+        None,
         UA,
         "/dav/books/contacts/",
         Some("token"),
@@ -164,7 +174,7 @@ fn other_failures_pass_through_as_send_errors() {
         Default::default(),
     );
 
-    let (_, ret) = expect_exchange(&mut sync, &http_response("403 Forbidden", &[], "denied"));
+    let (_, ret) = exchange(sync, &http_response("403 Forbidden", &[], "denied"));
     assert!(matches!(
         ret.unwrap_err(),
         WebdavSyncCollectionError::Send(WebdavSendError::HttpStatus { status: 403, .. })
@@ -181,10 +191,14 @@ const REPORT_NOT_SUPPORTED: &str = r#"<?xml version="1.0" encoding="utf-8"?>
   <d:supported-report/>
 </d:error>"#;
 
-fn enumerate(token: Option<&str>, fallback: bool) -> WebdavSyncCollection {
-    WebdavSyncCollection::new(
-        &base(),
-        &WebdavAuth::None,
+fn enumerate(
+    token: Option<&str>,
+    fallback: bool,
+) -> impl Future<Output = Result<WebdavSyncDelta, WebdavSyncCollectionError>> {
+    webdav_sync_collection(
+        IO,
+        base(),
+        None,
         UA,
         "/dav/books/contacts/",
         token,
@@ -202,8 +216,8 @@ fn an_unimplemented_report_is_told_apart_from_a_refused_request() {
         http_response("405 Method Not Allowed", &[], ""),
         http_response("501 Not Implemented", &[], ""),
     ] {
-        let mut sync = enumerate(None, false);
-        let (_, ret) = expect_exchange(&mut sync, &reply);
+        let sync = enumerate(None, false);
+        let (_, ret) = exchange(sync, &reply);
         assert!(matches!(
             ret.unwrap_err(),
             WebdavSyncCollectionError::UnsupportedReport
@@ -219,8 +233,8 @@ fn an_unimplemented_report_is_told_apart_from_a_refused_request() {
         http_response("401 Unauthorized", &[], ""),
         http_response("500 Internal Server Error", &[], ""),
     ] {
-        let mut sync = enumerate(None, false);
-        let (_, ret) = expect_exchange(&mut sync, &reply);
+        let sync = enumerate(None, false);
+        let (_, ret) = exchange(sync, &reply);
         assert!(
             matches!(
                 ret.unwrap_err(),
@@ -233,7 +247,7 @@ fn an_unimplemented_report_is_told_apart_from_a_refused_request() {
 
 #[test]
 fn the_fallback_enumerates_with_a_propfind_and_no_token() {
-    let mut sync = enumerate(Some("http://example.org/ns/sync/42"), true);
+    let sync = enumerate(Some("http://example.org/ns/sync/42"), true);
 
     // NOTE: the malformed card is listed like any other member: a PROPFIND
     // reads names and ETags out of the store and parses nothing, where the
@@ -262,7 +276,7 @@ fn the_fallback_enumerates_with_a_propfind_and_no_token() {
       </d:response>
     </d:multistatus>"#;
 
-    let (request, ret) = expect_exchange(&mut sync, &multistatus_response(xml));
+    let (request, ret) = exchange(sync, &multistatus_response(xml));
     assert!(request.starts_with("propfind /dav/books/contacts/ http/1.1\r\n"));
     assert!(request.contains("depth: 1\r\n"));
     assert!(request.contains("<d:getetag/>"));
@@ -282,7 +296,7 @@ fn the_fallback_enumerates_with_a_propfind_and_no_token() {
 fn the_fallback_flags_a_truncated_listing() {
     // NOTE: without the flag, a truncated listing read as a full snapshot makes
     // every member the server left out look deleted.
-    let mut sync = enumerate(None, true);
+    let sync = enumerate(None, true);
 
     let xml = r#"<d:multistatus xmlns:d="DAV:">
       <d:response>
@@ -298,7 +312,7 @@ fn the_fallback_flags_a_truncated_listing() {
       </d:response>
     </d:multistatus>"#;
 
-    let (_, ret) = expect_exchange(&mut sync, &multistatus_response(xml));
+    let (_, ret) = exchange(sync, &multistatus_response(xml));
 
     let delta = ret.unwrap();
     assert_eq!(delta.changed.len(), 1);
@@ -310,7 +324,7 @@ fn the_self_entry_is_skipped_however_the_server_spells_it() {
     // NOTE: RFC 4918 §14.7 allows an absolute href, and a PROPFIND always
     // answers with the collection itself, so a comparison against the raw href
     // would let the collection into the spine as a member named after itself.
-    let mut sync = enumerate(None, true);
+    let sync = enumerate(None, true);
 
     let xml = r#"<d:multistatus xmlns:d="DAV:">
       <d:response>
@@ -329,7 +343,7 @@ fn the_self_entry_is_skipped_however_the_server_spells_it() {
       </d:response>
     </d:multistatus>"#;
 
-    let (_, ret) = expect_exchange(&mut sync, &multistatus_response(xml));
+    let (_, ret) = exchange(sync, &multistatus_response(xml));
 
     let delta = ret.unwrap();
     assert_eq!(delta.changed.len(), 1);
@@ -341,9 +355,10 @@ fn the_self_entry_is_skipped_however_the_server_spells_it() {
 
 #[test]
 fn the_self_entry_is_skipped_however_the_server_encodes_it() {
-    let mut sync = WebdavSyncCollection::new(
-        &base(),
-        &WebdavAuth::None,
+    let sync = webdav_sync_collection(
+        IO,
+        base(),
+        None,
         UA,
         "/dav/user@example.org/work/",
         None,
@@ -368,7 +383,7 @@ fn the_self_entry_is_skipped_however_the_server_encodes_it() {
       </d:response>
     </d:multistatus>"#;
 
-    let (_, ret) = expect_exchange(&mut sync, &multistatus_response(xml));
+    let (_, ret) = exchange(sync, &multistatus_response(xml));
 
     let hrefs: Vec<String> = ret
         .unwrap()
@@ -419,8 +434,8 @@ fn an_enumeration_returns_the_member_rows_it_could_not_read() {
     </d:multistatus>"#;
 
     for fallback in [false, true] {
-        let mut sync = enumerate(None, fallback);
-        let (_, ret) = expect_exchange(&mut sync, &multistatus_response(xml));
+        let sync = enumerate(None, fallback);
+        let (_, ret) = exchange(sync, &multistatus_response(xml));
         let delta = ret.unwrap();
 
         let changed: Vec<(&str, Option<&str>)> = delta
@@ -461,7 +476,7 @@ fn an_enumeration_returns_the_member_rows_it_could_not_read() {
 
 #[test]
 fn a_weak_getetag_is_kept_whole() {
-    let mut sync = enumerate(None, true);
+    let sync = enumerate(None, true);
 
     let xml = r#"<d:multistatus xmlns:d="DAV:">
       <d:response>
@@ -473,7 +488,7 @@ fn a_weak_getetag_is_kept_whole() {
       </d:response>
     </d:multistatus>"#;
 
-    let (_, ret) = expect_exchange(&mut sync, &multistatus_response(xml));
+    let (_, ret) = exchange(sync, &multistatus_response(xml));
     assert_eq!(
         ret.unwrap().changed[0].etag.as_deref(),
         Some("W/\"etag-1\"")
@@ -482,7 +497,7 @@ fn a_weak_getetag_is_kept_whole() {
 
 #[test]
 fn a_cut_listing_fails_rather_than_list_fewer_members() {
-    let mut sync = enumerate(None, true);
+    let sync = enumerate(None, true);
 
     let xml = r#"<d:multistatus xmlns:d="DAV:">
       <d:response>
@@ -495,7 +510,7 @@ fn a_cut_listing_fails_rather_than_list_fewer_members() {
       <d:response>
         <d:href>/dav/books/contacts/bob.vcf</d:hr"#;
 
-    let (_, ret) = expect_exchange(&mut sync, &multistatus_response(xml));
+    let (_, ret) = exchange(sync, &multistatus_response(xml));
 
     match ret {
         Ok(delta) => panic!("listed {} of 2 members", delta.changed.len()),

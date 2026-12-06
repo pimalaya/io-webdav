@@ -15,151 +15,93 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "std")]
+//! # fn main() {
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4791::item::r#move::CaldavItemMove,
-//!     rfc4918::WebdavAuth,
+//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     rfc4791::item::r#move::caldav_item_move,
 //! };
 //! use url::Url;
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
 //! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let mut coroutine = CaldavItemMove::new(
-//!     &base_url,
-//!     &auth,
-//!     "io-webdav",
-//!     "/dav/calendars/personal/",
-//!     "task-1.ics",
-//!     "/dav/calendars/work/",
-//!     Some("\"abc123\""),
+//! let opts = Default::default();
+//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
+//!
+//! let calendar = "/dav/calendars/alice/work/";
+//! let target = "/dav/calendars/alice/home/";
+//! let r#move = caldav_item_move(
+//!     IO, &base_url, None, "io-webdav", calendar, "event-1.ics", target, None,
 //! );
-//! let mut arg = None;
-//!
-//! let moved = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(moved)) => break moved,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
-//!
-//! println!("moved {} (etag {:?})", moved.id, moved.etag);
+//! println!("{}", client.run(r#move).unwrap().href);
+//! # }
+//! # #[cfg(not(feature = "std"))]
+//! # fn main() {}
 //! ```
-
-use core::mem;
 
 use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
 
-use log::trace;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
+use secrecy::SecretString;
 use url::Url;
 
 use crate::{
-    coroutine::*,
     rfc4791::item::join_path,
     rfc4918::{
-        WebdavAuth, id_from_location,
+        id_from_location,
         put::duplicate_uid,
         read_etag,
         request::WebdavRequest,
-        send::{WebdavSendError, WebdavSendOk, WebdavSendRaw, check_members},
+        send::{WebdavSendError, WebdavSendOk, check_members, webdav_send},
         sent_href,
     },
 };
 
-/// Coroutine that moves a calendar item into another calendar.
-#[derive(Debug)]
-pub struct CaldavItemMove {
-    href: String,
-    state: State,
-}
+/// Moves `<calendar_path>/<id>` to `<target_path>/<id>`. `id` is the
+/// resource id, as a listing returns it (`CaldavItemRef::id`), the same on
+/// both sides.
+///
+/// The `Destination` is an absolute URL, which RFC 2518 required and every
+/// server takes, where RFC 4918 also allows a path.
+#[allow(clippy::too_many_arguments)]
+pub async fn caldav_item_move<V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    calendar_path: &str,
+    id: &str,
+    target_path: &str,
+    if_match: Option<&str>,
+) -> Result<CaldavItemMoveOk, WebdavSendError> {
+    let path = join_path(calendar_path, id);
+    let target = join_path(target_path, id);
+    let href = sent_href(base_url, &target);
+    let destination = base_url.join(&target).map_or(target, |url| url.to_string());
 
-impl CaldavItemMove {
-    /// Builds a new `move-item` coroutine moving `<calendar_path>/<id>` to
-    /// `<target_path>/<id>`. `id` is the resource id, as a listing
-    /// returns it (`CaldavItemRef::id`), the same on both sides.
-    pub fn new(
-        base_url: &Url,
-        auth: &WebdavAuth,
-        user_agent: &str,
-        calendar_path: &str,
-        id: &str,
-        target_path: &str,
-        if_match: Option<&str>,
-    ) -> Self {
-        let path = join_path(calendar_path, id);
-        // NOTE: an absolute URL, which RFC 2518 required and every server
-        // takes, where RFC 4918 also allows a path.
-        let target = join_path(target_path, id);
-        let href = sent_href(base_url, &target);
-        let destination = base_url.join(&target).map_or(target, |url| url.to_string());
-        let mut request = WebdavRequest::r#move(base_url, auth, user_agent, &path)
-            .destination(&destination)
-            .overwrite(false);
-        if let Some(etag) = if_match {
-            request = request.if_match(etag);
-        }
-        Self {
-            href,
-            state: State::Send(WebdavSendRaw::new(request.body(Vec::new()))),
-        }
+    let mut request = WebdavRequest::r#move(base_url, http_auth, user_agent, &path)
+        .destination(&destination)
+        .overwrite(false);
+
+    if let Some(etag) = if_match {
+        request = request.if_match(etag);
     }
+
+    let ok = webdav_send(io, request.body(Vec::new()))
+        .await
+        .map_err(duplicate_uid)?;
+
+    let WebdavSendOk { response, .. } = check_members(ok)?;
+    let etag = read_etag(&response);
+    let id = id_from_location(&href).unwrap_or_default();
+
+    Ok(CaldavItemMoveOk { id, href, etag })
 }
 
-impl WebdavCoroutine for CaldavItemMove {
-    type Yield = WebdavYield;
-    type Return = Result<CaldavItemMoveOk, WebdavSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::Send(send) => {
-                let ok = match send.resume(arg) {
-                    WebdavCoroutineState::Yielded(yielded) => {
-                        return WebdavCoroutineState::Yielded(yielded);
-                    }
-                    WebdavCoroutineState::Complete(Err(err)) => {
-                        return WebdavCoroutineState::Complete(Err(duplicate_uid(err)));
-                    }
-                    WebdavCoroutineState::Complete(Ok(ok)) => ok,
-                };
-
-                let WebdavSendOk { response, .. } = match check_members(ok) {
-                    Ok(ok) => ok,
-                    Err(err) => return WebdavCoroutineState::Complete(Err(err)),
-                };
-                let etag = read_etag(&response);
-                let href = mem::take(&mut self.href);
-                let id = id_from_location(&href).unwrap_or_default();
-                WebdavCoroutineState::Complete(Ok(CaldavItemMoveOk { id, href, etag }))
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    Send(WebdavSendRaw),
-}
-
-/// Outcome of a successful [`CaldavItemMove`] resume.
+/// Outcome of a successful [`caldav_item_move`].
 #[derive(Clone, Debug)]
 pub struct CaldavItemMoveOk {
     /// Item resource id in the target calendar, the source's own: the last

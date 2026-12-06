@@ -21,64 +21,40 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "std")]
+//! # fn main() {
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4918::WebdavAuth,
-//!     rfc6352::card::create::CarddavCardCreate,
+//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     rfc6352::card::create::carddav_card_create,
 //! };
 //! use url::Url;
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
 //! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let vcard = b"BEGIN:VCARD\r\n...\r\nEND:VCARD\r\n".to_vec();
-//! let mut coroutine = CarddavCardCreate::new(
-//!     &base_url,
-//!     &auth,
-//!     "io-webdav",
-//!     "/dav/addressbooks/contacts/",
-//!     "alice",
-//!     vcard,
+//! let opts = Default::default();
+//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
+//!
+//! let addressbook = "/dav/addressbooks/alice/family/";
+//! let vcard = b"BEGIN:VCARD\r\nEND:VCARD\r\n".to_vec();
+//! let create = carddav_card_create(
+//!     IO, &base_url, None, "io-webdav", addressbook, "card-1.vcf", vcard,
 //! );
-//! let mut arg = None;
-//!
-//! let created = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(created)) => break created,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
-//!
-//! println!("created {} (etag {:?})", created.id, created.etag);
+//! println!("{}", client.run(create).unwrap().id);
+//! # }
+//! # #[cfg(not(feature = "std"))]
+//! # fn main() {}
 //! ```
-
-use core::mem;
 
 use alloc::{string::String, vec::Vec};
 
-use log::trace;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
+use secrecy::SecretString;
 use url::Url;
 
 use crate::{
-    coroutine::*,
     rfc4918::{
-        WebdavAuth, id_from_location,
-        put::{WebdavPut, WebdavPutArgs, duplicate_uid},
+        id_from_location,
+        put::{WebdavPutArgs, duplicate_uid, webdav_put},
         read_etag,
         send::{WebdavSendError, WebdavSendOk},
         sent_href,
@@ -86,78 +62,47 @@ use crate::{
     rfc6352::card::join_path,
 };
 
-/// Coroutine that creates a card.
-#[derive(Debug)]
-pub struct CarddavCardCreate {
-    href: String,
-    state: State,
-}
+/// Creates the card `<addressbook_path>/<id>` holding `vcard`, refused
+/// when a resource already holds that id.
+pub async fn carddav_card_create<V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    addressbook_path: &str,
+    id: &str,
+    vcard: Vec<u8>,
+) -> Result<CarddavCardCreateOk, WebdavSendError> {
+    let path = join_path(addressbook_path, id);
+    let sent = sent_href(base_url, &path);
 
-impl CarddavCardCreate {
-    /// Builds a new `create-card` coroutine.
-    pub fn new(
-        base_url: &Url,
-        auth: &WebdavAuth,
-        user_agent: &str,
-        addressbook_path: &str,
-        id: &str,
-        vcard: Vec<u8>,
-    ) -> Self {
-        let path = join_path(addressbook_path, id);
-        let put = WebdavPut::new(WebdavPutArgs {
+    let put = webdav_put(
+        io,
+        WebdavPutArgs {
             base_url,
-            auth,
+            http_auth,
             user_agent,
             path: &path,
             content_type: "text/vcard; charset=utf-8",
             body: vcard,
             if_match: None,
             if_none_match: Some("*"),
-        });
-        Self {
-            href: sent_href(base_url, &path),
-            state: State::WebdavPut(put),
-        }
-    }
+        },
+    );
+
+    let WebdavSendOk { response, .. } = put.await.map_err(duplicate_uid)?;
+    let etag = read_etag(&response);
+
+    let href = match response.header("location") {
+        Some(location) if id_from_location(location).is_some() => location.into(),
+        _ => sent,
+    };
+
+    let id = id_from_location(&href).unwrap_or_default();
+    Ok(CarddavCardCreateOk { id, href, etag })
 }
 
-impl WebdavCoroutine for CarddavCardCreate {
-    type Yield = WebdavYield;
-    type Return = Result<CarddavCardCreateOk, WebdavSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::WebdavPut(put) => {
-                let ok = match put.resume(arg) {
-                    WebdavCoroutineState::Yielded(yielded) => {
-                        return WebdavCoroutineState::Yielded(yielded);
-                    }
-                    WebdavCoroutineState::Complete(Err(err)) => {
-                        return WebdavCoroutineState::Complete(Err(duplicate_uid(err)));
-                    }
-                    WebdavCoroutineState::Complete(Ok(ok)) => ok,
-                };
-
-                let WebdavSendOk { response, .. } = ok;
-                let etag = read_etag(&response);
-                let href = match response.header("location") {
-                    Some(location) if id_from_location(location).is_some() => location.into(),
-                    _ => mem::take(&mut self.href),
-                };
-                let id = id_from_location(&href).unwrap_or_default();
-                WebdavCoroutineState::Complete(Ok(CarddavCardCreateOk { id, href, etag }))
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    WebdavPut(WebdavPut),
-}
-
-/// Outcome of a successful [`CarddavCardCreate`] resume.
+/// Outcome of a successful [`carddav_card_create`].
 #[derive(Clone, Debug)]
 pub struct CarddavCardCreateOk {
     /// Card resource id: the `Location` header's last path segment when the

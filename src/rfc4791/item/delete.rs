@@ -14,103 +14,54 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "std")]
+//! # fn main() {
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4791::item::delete::CaldavItemDelete,
-//!     rfc4918::WebdavAuth,
+//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     rfc4791::item::delete::caldav_item_delete,
 //! };
 //! use url::Url;
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
 //! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let mut coroutine = CaldavItemDelete::new(
-//!     &base_url,
-//!     &auth,
-//!     "io-webdav",
-//!     "/dav/calendars/personal/",
-//!     "event-1.ics",
-//!     None,
-//! );
-//! let mut arg = None;
+//! let opts = Default::default();
+//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
 //!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(_)) => break,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! }
+//! let calendar = "/dav/calendars/alice/work/";
+//! let delete = caldav_item_delete(
+//!     IO, &base_url, None, "io-webdav", calendar, "event-1.ics", None,
+//! );
+//! client.run(delete).unwrap();
+//! # }
+//! # #[cfg(not(feature = "std"))]
+//! # fn main() {}
 //! ```
 
 use alloc::vec::Vec;
 
-use log::trace;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
+use secrecy::SecretString;
 use url::Url;
 
 use crate::{
-    coroutine::*,
     rfc4791::item::join_path,
     rfc4918::{
-        WebdavAuth,
-        delete::WebdavDelete,
+        delete::webdav_delete,
         send::{WebdavSendError, WebdavSendOk},
     },
 };
 
-/// Coroutine that deletes a calendar item.
-#[derive(Debug)]
-pub struct CaldavItemDelete {
-    state: State,
-}
-
-impl CaldavItemDelete {
-    /// Builds a new `delete-item` coroutine. `id` is the resource id, as a
-    /// listing returns it (`CaldavItemRef::id`).
-    pub fn new(
-        base_url: &Url,
-        auth: &WebdavAuth,
-        user_agent: &str,
-        calendar_path: &str,
-        id: &str,
-        if_match: Option<&str>,
-    ) -> Self {
-        let path = join_path(calendar_path, id);
-        Self {
-            state: State::WebdavDelete(WebdavDelete::new(
-                base_url, auth, user_agent, &path, if_match,
-            )),
-        }
-    }
-}
-
-impl WebdavCoroutine for CaldavItemDelete {
-    type Yield = WebdavYield;
-    type Return = Result<WebdavSendOk<Vec<u8>>, WebdavSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::WebdavDelete(delete) => delete.resume(arg),
-        }
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    WebdavDelete(WebdavDelete),
+/// Deletes the calendar item `id`, the resource id as a listing returns it
+/// (`CaldavItemRef::id`), gated on `if_match` when given.
+pub async fn caldav_item_delete<V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    calendar_path: &str,
+    id: &str,
+    if_match: Option<&str>,
+) -> Result<WebdavSendOk<Vec<u8>>, WebdavSendError> {
+    let path = join_path(calendar_path, id);
+    webdav_delete(io, base_url, http_auth, user_agent, &path, if_match).await
 }

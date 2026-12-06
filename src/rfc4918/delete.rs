@@ -3,106 +3,63 @@
 //! Generic `DELETE` coroutine (RFC 4918 §9.6).
 //!
 //! Sends a `DELETE` against `path`. Servers may return 204 No Content (empty
-//! body) or a multistatus when the deletion partially failed; callers inspect
-//! the response status to disambiguate.
+//! body) or a multistatus when the deletion partially failed; a multistatus
+//! naming a member the server failed on fails the coroutine.
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "std")]
+//! # fn main() {
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4918::{WebdavAuth, delete::WebdavDelete},
+//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     rfc4918::delete::webdav_delete,
 //! };
 //! use url::Url;
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
 //! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let mut coroutine = WebdavDelete::new(&base_url, &auth, "io-webdav", "/dav/collection/", None);
-//! let mut arg = None;
+//! let opts = Default::default();
+//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
 //!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(_)) => break,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! }
+//! let path = "/dav/calendars/personal/event-1.ics";
+//! let delete = webdav_delete(
+//!     IO, &base_url, None, "io-webdav", path, Some("etag-1"),
+//! );
+//! client.run(delete).unwrap();
+//! # }
+//! # #[cfg(not(feature = "std"))]
+//! # fn main() {}
 //! ```
 
 use alloc::vec::Vec;
 
-use log::trace;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
+use secrecy::SecretString;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    rfc4918::{
-        WebdavAuth,
-        request::WebdavRequest,
-        send::{WebdavSendError, WebdavSendOk, WebdavSendRaw, check_members},
-    },
-    webdav_try,
+use crate::rfc4918::{
+    request::WebdavRequest,
+    send::{WebdavSendError, WebdavSendOk, check_members, webdav_send},
 };
 
-/// Coroutine that runs a `DELETE`, failing on a 207 that names the members
-/// the server could not delete (RFC 4918 §9.6.1).
-#[derive(Debug)]
-pub struct WebdavDelete {
-    state: State,
-}
+/// Runs a `DELETE` against `path`, failing on a 207 that names the members
+/// the server could not delete (RFC 4918 §9.6.1). `if_match` carries the
+/// optional `If-Match` ETag (RFC 9110 §13.1.1).
+pub async fn webdav_delete<V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    path: &str,
+    if_match: Option<&str>,
+) -> Result<WebdavSendOk<Vec<u8>>, WebdavSendError> {
+    let mut builder = WebdavRequest::delete(base_url, http_auth, user_agent, path);
 
-impl WebdavDelete {
-    /// Builds a new `DELETE` coroutine. `if_match` carries the optional
-    /// `If-Match` ETag (RFC 9110 §13.1.1).
-    pub fn new(
-        base_url: &Url,
-        auth: &WebdavAuth,
-        user_agent: &str,
-        path: &str,
-        if_match: Option<&str>,
-    ) -> Self {
-        let mut builder = WebdavRequest::delete(base_url, auth, user_agent, path);
-        if let Some(etag) = if_match {
-            builder = builder.if_match(etag);
-        }
-        let request = builder.body(Vec::new());
-        Self {
-            state: State::Send(WebdavSendRaw::new(request)),
-        }
+    if let Some(etag) = if_match {
+        builder = builder.if_match(etag);
     }
-}
 
-impl WebdavCoroutine for WebdavDelete {
-    type Yield = WebdavYield;
-    type Return = Result<WebdavSendOk<Vec<u8>>, WebdavSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::Send(send) => {
-                let ok = webdav_try!(send, arg);
-                WebdavCoroutineState::Complete(check_members(ok))
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    Send(WebdavSendRaw),
+    let ok = webdav_send(io, builder.body(Vec::new())).await?;
+    check_members(ok)
 }

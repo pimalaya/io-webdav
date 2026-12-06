@@ -3,13 +3,13 @@
 //! <https://www.rfc-editor.org/rfc/rfc4918>
 //!
 //! This module carries the WebDAV vocabulary shared across every RFC layer:
-//! the authentication scheme, the namespace and property model, the parsed
-//! multistatus body and the `DAV:` property constants.
+//! the namespace and property model, the parsed multistatus body and the
+//! `DAV:` property constants.
 //!
 //! Next to them live the helpers every coroutine reuses: the XML
-//! request-body generators, the multistatus parser, the `Authorization`
-//! header emitter, request-path resolution and `ETag` extraction. Each
-//! WebDAV method is its own submodule.
+//! request-body generators, the multistatus parser, request-path resolution
+//! and `ETag` extraction. Each WebDAV method is its own submodule (`client`
+//! feature), an `async fn` asking io-http's `HttpSend` of its host.
 //!
 //! Bodies are generated from [`WebdavProperty`] selectors rather than
 //! hard-coded templates, each selector carrying its [`WebdavNamespace`], so the
@@ -18,8 +18,6 @@
 
 #[cfg(feature = "client")]
 pub mod copy;
-#[cfg(feature = "client")]
-pub mod coroutine;
 #[cfg(feature = "client")]
 pub mod delete;
 #[cfg(feature = "client")]
@@ -60,9 +58,7 @@ use alloc::{
 };
 
 #[cfg(feature = "client")]
-use io_http::{
-    rfc6750::bearer::HttpAuthBearer, rfc7617::basic::HttpAuthBasic, rfc9110::response::HttpResponse,
-};
+use io_http::rfc9110::response::HttpResponse;
 use log::trace;
 #[cfg(feature = "client")]
 use serde::{
@@ -73,23 +69,6 @@ use thiserror::Error;
 use url::Url;
 
 use crate::rfc4918::xml::{XmlEvent, XmlScanner, attr, decode_attr, decode_text, same_name};
-
-/// Authentication scheme used by the WebDAV client.
-///
-/// Covers the three modes CalDAV and CardDAV deployments handle in practice,
-/// reusing the io-http credential types. Higher-level coroutines never observe
-/// a credential, only the header value [`emit_header`] formats out of it.
-#[cfg(feature = "client")]
-#[derive(Clone, Debug, Default)]
-pub enum WebdavAuth {
-    /// No authentication; no `Authorization` header is emitted.
-    #[default]
-    None,
-    /// HTTP Basic authentication (RFC 7617).
-    Basic(HttpAuthBasic),
-    /// HTTP Bearer authentication (RFC 6750).
-    Bearer(HttpAuthBearer),
-}
 
 /// An XML namespace: its URI plus the prefix used when serializing request
 /// bodies.
@@ -777,8 +756,8 @@ pub enum WebdavMultistatusParseError {
     },
 }
 
-/// A representation [`WebdavPropfind`](propfind::WebdavPropfind) and
-/// [`WebdavReport`](report::WebdavReport) parse a multistatus body into.
+/// A representation [`webdav_propfind`](propfind::webdav_propfind) and
+/// [`webdav_report`](report::webdav_report) parse a multistatus body into.
 ///
 /// Implemented by [`WebdavMultistatus`], vocabulary-agnostic, and by
 /// [`WebdavMultistatusOf`](typed::WebdavMultistatusOf), typed by the caller.
@@ -1217,18 +1196,6 @@ fn push_text<'a>(text: &mut Cow<'a, str>, piece: Cow<'a, str>) {
         text.to_mut().push_str(&piece);
     }
 }
-
-/// Returns the value of the HTTP `Authorization` header for the given scheme,
-/// or [`None`] when no header should be emitted.
-#[cfg(feature = "client")]
-pub fn emit_header(auth: &WebdavAuth) -> Option<String> {
-    match auth {
-        WebdavAuth::None => None,
-        WebdavAuth::Basic(credentials) => Some(credentials.to_authorization()),
-        WebdavAuth::Bearer(token) => Some(token.to_authorization()),
-    }
-}
-
 /// Resolves `path` against `base_url`.
 ///
 /// An empty path returns `base_url` unchanged, an absolute path replaces the
@@ -1413,9 +1380,6 @@ mod tests {
     #[cfg(feature = "client")]
     use alloc::borrow::Cow;
     use alloc::string::ToString;
-
-    #[cfg(feature = "client")]
-    use io_http::{rfc6750::bearer::HttpAuthBearer, rfc7617::basic::HttpAuthBasic};
 
     use crate::rfc4918::*;
 
@@ -1681,27 +1645,6 @@ mod tests {
         let ms = parse_multistatus(xml).unwrap();
         let entry = &ms.responses[0];
         assert_eq!(entry.text(principal), Some("/principals/alice/"));
-    }
-
-    #[cfg(feature = "client")]
-    #[test]
-    fn none_emits_nothing() {
-        assert!(emit_header(&WebdavAuth::None).is_none());
-    }
-
-    #[cfg(feature = "client")]
-    #[test]
-    fn basic_encodes_credentials() {
-        let auth = WebdavAuth::Basic(HttpAuthBasic::new("alice", "secret"));
-        // NOTE: base64("alice:secret") = "YWxpY2U6c2VjcmV0"
-        assert_eq!(emit_header(&auth).unwrap(), "Basic YWxpY2U6c2VjcmV0");
-    }
-
-    #[cfg(feature = "client")]
-    #[test]
-    fn bearer_prepends_scheme() {
-        let auth = WebdavAuth::Bearer(HttpAuthBearer::new("xyz"));
-        assert_eq!(emit_header(&auth).unwrap(), "Bearer xyz");
     }
 
     #[test]

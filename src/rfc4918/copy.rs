@@ -5,111 +5,61 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "std")]
+//! # fn main() {
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4918::{WebdavAuth, copy::WebdavCopy},
+//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     rfc4918::copy::webdav_copy,
 //! };
 //! use url::Url;
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
 //! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let mut coroutine = WebdavCopy::new(
-//!     &base_url,
-//!     &auth,
-//!     "io-webdav",
-//!     "/dav/calendars/personal/event-1.ics",
-//!     "/dav/calendars/work/event-1.ics",
-//!     false,
-//!     0,
-//! );
-//! let mut arg = None;
+//! let opts = Default::default();
+//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
 //!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(_)) => break,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! }
+//! let (from, to) = ("/dav/a.ics", "https://dav.example.org/dav/b.ics");
+//! let coroutine = webdav_copy(
+//!     IO, &base_url, None, "io-webdav", from, to, false, 0,
+//! );
+//! client.run(coroutine).unwrap();
+//! # }
+//! # #[cfg(not(feature = "std"))]
+//! # fn main() {}
 //! ```
 
 use alloc::vec::Vec;
 
-use log::trace;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
+use secrecy::SecretString;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    rfc4918::{
-        WebdavAuth,
-        request::WebdavRequest,
-        send::{WebdavSendError, WebdavSendOk, WebdavSendRaw, check_members},
-    },
-    webdav_try,
+use crate::rfc4918::{
+    request::WebdavRequest,
+    send::{WebdavSendError, WebdavSendOk, check_members, webdav_send},
 };
 
-/// Coroutine that runs a `COPY` of `path` to `destination`, failing on a 207
-/// that names the members the server could not copy (RFC 4918 §9.8.5).
-#[derive(Debug)]
-pub struct WebdavCopy {
-    state: State,
-}
+/// Runs a `COPY` of `path` to `destination`, failing on a 207 that names the
+/// members the server could not copy (RFC 4918 §9.8.5). `depth` is the
+/// `Depth` header (`0` for a resource or a bare collection, `1` with its
+/// members).
+#[allow(clippy::too_many_arguments)]
+pub async fn webdav_copy<V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    path: &str,
+    destination: &str,
+    overwrite: bool,
+    depth: u8,
+) -> Result<WebdavSendOk<Vec<u8>>, WebdavSendError> {
+    let request = WebdavRequest::copy(base_url, http_auth, user_agent, path)
+        .destination(destination)
+        .overwrite(overwrite)
+        .depth(depth)
+        .body(Vec::new());
 
-impl WebdavCopy {
-    /// Builds a new `COPY` coroutine. `depth` is the `Depth` header (typically
-    /// `0` for resources, `infinity` is encoded by the server, expose only the
-    /// `0` / `1` case here).
-    pub fn new(
-        base_url: &Url,
-        auth: &WebdavAuth,
-        user_agent: &str,
-        path: &str,
-        destination: &str,
-        overwrite: bool,
-        depth: u8,
-    ) -> Self {
-        let request = WebdavRequest::copy(base_url, auth, user_agent, path)
-            .destination(destination)
-            .overwrite(overwrite)
-            .depth(depth)
-            .body(Vec::new());
-        Self {
-            state: State::Send(WebdavSendRaw::new(request)),
-        }
-    }
-}
-
-impl WebdavCoroutine for WebdavCopy {
-    type Yield = WebdavYield;
-    type Return = Result<WebdavSendOk<Vec<u8>>, WebdavSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::Send(send) => {
-                let ok = webdav_try!(send, arg);
-                WebdavCoroutineState::Complete(check_members(ok))
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    Send(WebdavSendRaw),
+    let ok = webdav_send(io, request).await?;
+    check_members(ok)
 }

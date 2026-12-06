@@ -8,86 +8,49 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "std")]
+//! # fn main() {
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4918::{WebdavAuth, options::WebdavOptions},
+//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     rfc4918::options::webdav_options,
 //! };
 //! use url::Url;
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
 //! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let mut coroutine = WebdavOptions::new(&base_url, &auth, "io-webdav", "/dav/");
-//! let mut arg = None;
+//! let opts = Default::default();
+//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
 //!
-//! let ok = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(ok)) => break ok,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
+//! let coroutine = webdav_options(
+//!     IO, &base_url, None, "io-webdav", "/dav/",
+//! );
+//! let ok = client.run(coroutine).unwrap();
 //!
 //! println!("DAV: {:?}", ok.response.header("dav"));
+//! # }
+//! # #[cfg(not(feature = "std"))]
+//! # fn main() {}
 //! ```
 
 use alloc::vec::Vec;
 
-use log::trace;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
+use secrecy::SecretString;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    rfc4918::{
-        WebdavAuth,
-        request::WebdavRequest,
-        send::{WebdavSendError, WebdavSendOk, WebdavSendRaw},
-    },
+use crate::rfc4918::{
+    request::WebdavRequest,
+    send::{WebdavSendError, WebdavSendOk, webdav_send},
 };
 
-/// Coroutine that runs an `OPTIONS`.
-#[derive(Debug)]
-pub struct WebdavOptions {
-    state: State,
-}
-
-impl WebdavOptions {
-    /// Builds a new `OPTIONS` coroutine.
-    pub fn new(base_url: &Url, auth: &WebdavAuth, user_agent: &str, path: &str) -> Self {
-        let request = WebdavRequest::options(base_url, auth, user_agent, path).body(Vec::new());
-        Self {
-            state: State::Send(WebdavSendRaw::new(request)),
-        }
-    }
-}
-
-impl WebdavCoroutine for WebdavOptions {
-    type Yield = WebdavYield;
-    type Return = Result<WebdavSendOk<Vec<u8>>, WebdavSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::Send(send) => send.resume(arg),
-        }
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    Send(WebdavSendRaw),
+/// Runs an `OPTIONS` against `path`, relative to `base_url`.
+pub async fn webdav_options<V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    path: &str,
+) -> Result<WebdavSendOk<Vec<u8>>, WebdavSendError> {
+    let request = WebdavRequest::options(base_url, http_auth, user_agent, path).body(Vec::new());
+    webdav_send(io, request).await
 }

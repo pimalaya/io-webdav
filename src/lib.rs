@@ -4,24 +4,31 @@
 
 //! # io-webdav
 //!
-//! I/O-free WebDAV client coroutines built on io-http: every network exchange
-//! is a resumable state machine emitting read and write requests instead of
-//! performing I/O itself.
+//! I/O-free WebDAV, CalDAV and CardDAV client coroutines on
+//! [io-free](https://github.com/pimalaya/io-free): every request is a plain
+//! `async fn` asking io-http's `HttpSend` of its host instead of performing
+//! I/O itself (the request goes up, an owned response comes back). Who
+//! answers it is the application's choice: io-http's layer over io-free's
+//! network requests, one connection per origin, or an HTTP stack of its own.
+//! The `std` feature ships a ready-made blocking client for callers who just
+//! want a working one.
 //!
-//! The caller owns the socket and pumps the coroutine with the bytes it read,
-//! whatever the runtime (blocking, async, in-memory tests). The `std` feature
-//! ships a ready-made std-blocking pump for callers who just want a working
-//! client.
+//! Every request goes up with the default network profile: a host serving
+//! several backends, each with its own network settings, sets the profile of
+//! the backend whose coroutine it runs on each request it answers. A redirect
+//! comes back as its 3xx response: the discovery coroutines ask the host to
+//! decide one, proposing to stop, every other coroutine fails on it.
 //!
 //! ## Features
 //!
 //! The vocabulary (namespaces, properties, hrefs and ids, the multistatus
 //! parsers and the request body builders) is always compiled. `client`, on by
-//! default, adds the coroutines and io-http. `server` adds [`server`]: request
-//! body and header parsers plus multistatus and error body writers, for a
-//! server that owns its HTTP stack. `std` adds the blocking client, and each
-//! TLS feature (`rustls-ring` by default, `rustls-aws`, `native-tls`) its
-//! connector.
+//! default, adds the coroutines and the client trait pair, with io-free,
+//! io-http's `client` feature and secrecy. `server` adds the `server` module:
+//! request body and header parsers plus multistatus and error body writers,
+//! for a server that owns its HTTP stack. `std`, on by default, adds the
+//! blocking client on pimalaya-stream's network host; it picks no TLS
+//! provider, the application enables one on pimalaya-stream.
 //!
 //! ## Layout: one folder per RFC
 //!
@@ -30,12 +37,12 @@
 //! PROPPATCH, MKCOL, COPY, MOVE, DELETE, GET, PUT, OPTIONS and REPORT
 //! requests.
 //!
-//! Next to them it carries the multistatus response parsers, the
-//! [`rfc4918::WebdavAuth`] modes and the low-level send coroutine every
-//! higher request builds on. A multistatus reads either vocabulary-agnostic
-//! or into a serde type of the caller ([`rfc4918::typed`]), over a scanner
-//! built for the XML WebDAV servers send, which probes short spans 16 bytes
-//! at a time with the SSE2 or NEON compares of the build.
+//! Next to them it carries the multistatus response parsers and the send
+//! coroutine every higher request builds on. A multistatus reads either
+//! vocabulary-agnostic or into a serde type of the caller
+//! ([`rfc4918::typed`]), over a scanner built for the XML WebDAV servers send,
+//! which probes short spans 16 bytes at a time with the SSE2 or NEON compares
+//! of the build.
 //!
 //! [`rfc4791`] covers CalDAV (calendar collections and items) and
 //! [`rfc6352`] CardDAV (address book collections and cards). The two are
@@ -47,35 +54,38 @@
 //! sync-collection REPORT and its tokens, protocol-neutral so both layers
 //! use it, plus the PROPFIND enumeration for a server implementing none.
 //!
-//! Three modules span the RFC modules and therefore live at the crate root.
-//! [`coroutine`] defines the coroutine contract every state machine
-//! implements. The optional [`client`] module (`std` feature) is the
-//! std-blocking pump: a light client wrapping any stream you opened yourself,
-//! or a full client opening the TCP/TLS connection itself when one of the TLS
-//! features is enabled. The optional [`server`] module (`server` feature) is
-//! the server side, without a session.
+//! Two modules span the RFC modules and therefore live at the crate root.
+//! The optional [`client`] module (`client` feature) holds the
+//! `WebdavClient` and `WebdavClientAsync` trait pair, every method a default
+//! over one `run` an application implements on its own host, and, under
+//! `std`, `WebdavClientStd`, the blocking implementation over io-http's
+//! `HttpClientStd`. The optional `server` module (`server` feature) is the
+//! server side, without a session.
 //!
-//! ## The coroutine contract
+//! ## The coroutines
 //!
-//! Every coroutine implements [`coroutine::WebdavCoroutine`]: a resume method
-//! taking the bytes read since the last step and returning either an
-//! intermediate yield or a terminal completion. Standard coroutines yield the
-//! shared read and write requests of [`coroutine::WebdavYield`].
+//! Every coroutine is an `async fn` bounded by the requests it asks:
+//! `Yields<HttpSend>`, plus `Yields<HttpRedirectDecide>` for the discovery
+//! coroutines, so it runs over any vocabulary holding them: io-http's `Http`
+//! for a host speaking HTTP only, or an application's own. Every request goes
+//! through [`webdav_send`], the discovery ones through
+//! [`webdav_follow_redirects`].
 //!
-//! The redirect-aware discovery coroutines declare their own
-//! [`rfc4918::coroutine::WebdavRedirectYield`], surfacing a 3xx response to the
-//! caller as a redirect request instead of following it, so the caller decides
-//! whether to reconnect to the new authority and retry.
-//!
-//! The [`webdav_try`] macro chains an inner coroutine step inside an outer
-//! resume, re-yielding and short-circuiting like the question mark operator.
+//! [`webdav_send`]: rfc4918::send::webdav_send
+//! [`webdav_follow_redirects`]: rfc4918::follow_redirects::webdav_follow_redirects
 //!
 //! ## Conventions
 //!
 //! The crate is no_std with alloc. std only enters behind the `std` feature.
 //! Every public item carries the bare `Webdav` prefix, the protocol not being
-//! version-scoped. Logging follows the library rules: state changes at debug
-//! level, in-process steps and data dumps at trace level.
+//! version-scoped, or the `Caldav` and `Carddav` prefixes of its layer.
+//! Logging follows the library rules: state changes at debug level, in-process
+//! steps and data dumps at trace level. A request body is never logged, at
+//! any level; a response body is traced whole, the multistatus a `PROPFIND`, a
+//! `PROPPATCH` or a `REPORT` answers, the calendar and address data a `REPORT`
+//! returns included, so a trace log holds the user's events and contacts. A
+//! URL is logged through io-http's `HttpUrlLog`, its userinfo and its query
+//! values redacted.
 //!
 //! The crate stays byte-oriented. An iCalendar or vCard payload is carried as
 //! raw bytes in both directions, the parse belonging to ical and vcard
@@ -100,10 +110,9 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
-#[cfg(feature = "std")]
-pub mod client;
 #[cfg(feature = "client")]
-pub mod coroutine;
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
+pub mod client;
 pub mod rfc4791;
 pub mod rfc4918;
 #[cfg(feature = "client")]

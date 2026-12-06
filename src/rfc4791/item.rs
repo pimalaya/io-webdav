@@ -41,7 +41,7 @@ use crate::{
 };
 
 /// Item reference (id plus ETag, no body) returned by
-/// [`CaldavItemEnum`](crate::rfc4791::item::enumerate::CaldavItemEnum).
+/// [`caldav_item_enum`](crate::rfc4791::item::enumerate::caldav_item_enum).
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CaldavItemRef {
     /// Resource id: the last path segment of the item href, read as
@@ -56,7 +56,7 @@ pub struct CaldavItemRef {
 }
 
 /// Raw calendar item entry returned by
-/// [`CaldavItemList`](crate::rfc4791::item::list::CaldavItemList).
+/// [`caldav_item_list`](crate::rfc4791::item::list::caldav_item_list).
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CaldavItemEntry {
     /// Resource id: the last path segment of the item's href (see

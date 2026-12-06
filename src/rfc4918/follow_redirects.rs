@@ -1,95 +1,123 @@
-//! # Redirect-surfacing send
+//! # Redirect-aware send
 //!
-//! Send coroutine that surfaces 3xx redirects to the caller.
+//! The send of the discovery coroutines (current-user-principal,
+//! calendar-home-set, addressbook-home-set), for which a redirect belongs to
+//! the protocol: a provider relocating its DAV context root answers the
+//! discovery with a 3xx.
 //!
-//! Runs an HTTP/1.1 exchange and turns the underlying
-//! `HttpSendYield::WantsRedirect` into a
-//! [`WebdavRedirectYield::WantsRedirect`] so the client can rebuild its
-//! connection and restart the operation against the new target URL.
+//! [`webdav_follow_redirects`] sends the request and, on a redirect, asks
+//! io-http's [`HttpRedirectDecide`] through [`http_redirect_follow`],
+//! proposing [`HttpRedirectDecision::Stop`] whatever the target's origin: the
+//! crate's rule, kept from before io-free, is that the caller alone decides
+//! to follow a discovery redirect. A host leaving the request to io-http's
+//! layer gets that proposal, and the coroutine fails with
+//! [`WebdavFollowRedirectsError::UnexpectedRedirect`], naming the target; a
+//! host answering the request itself may decide to follow, the credential
+//! going along only on [`HttpRedirectDecision::FollowWithAuth`], and the
+//! coroutine then follows [`WEBDAV_DISCOVERY_MAX_REDIRECTS`] redirects at
+//! most.
 //!
-//! The success body is returned raw; callers parse it with
-//! `parse_multistatus`.
+//! io-http asks the host only for a request of a safe method (`GET`, `HEAD`,
+//! `OPTIONS`, `TRACE`, `PROPFIND`, `REPORT`), never replaying a request
+//! changing the server's state elsewhere: a discovery is a `PROPFIND`, so its
+//! redirect reaches the host. A request of another method sent through
+//! [`webdav_follow_redirects`] asks nothing and fails on its redirect with
+//! [`WebdavFollowRedirectsError::UnexpectedRedirect`].
 //!
-//! [`WebdavRedirectYield::WantsRedirect`]: crate::rfc4918::coroutine::WebdavRedirectYield::WantsRedirect
+//! The success body is returned raw, beside the URL the request ended at
+//! ([`WebdavFollowRedirectsOk::url`]): callers parse the body as a
+//! multistatus and resolve its relative hrefs against that URL, the target of
+//! the last redirect followed (RFC 4918 §8.3).
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "std")]
+//! # fn main() {
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState},
+//!     client::{IO, WebdavClient, WebdavClientStd},
 //!     rfc4918::{
-//!         WebdavAuth,
-//!         coroutine::WebdavRedirectYield,
-//!         follow_redirects::WebdavFollowRedirects,
-//!         request::WebdavRequest,
+//!         follow_redirects::webdav_follow_redirects, request::WebdavRequest,
 //!     },
 //! };
 //! use url::Url;
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
 //! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let request = WebdavRequest::propfind(&base_url, &auth, "io-webdav", "/")
+//! let opts = Default::default();
+//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
+//!
+//! let request = WebdavRequest::propfind(&base_url, None, "io-webdav", "/")
 //!     .content_type_xml()
 //!     .body(Vec::new());
-//! let mut coroutine = WebdavFollowRedirects::new(request);
-//! let mut arg = None;
+//! let ok = client.run(webdav_follow_redirects(IO, request)).unwrap();
 //!
-//! let ok = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavRedirectYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavRedirectYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavRedirectYield::WantsRedirect { url, .. }) => {
-//!             todo!("reconnect to {url}");
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(ok)) => break ok,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
-//!
-//! println!("{} bytes", ok.body.len());
+//! println!("{} bytes from {}", ok.body.len(), ok.url);
+//! # }
+//! # #[cfg(not(feature = "std"))]
+//! # fn main() {}
 //! ```
 
-use core::mem;
+use core::{fmt, mem};
 
 use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
 
+use io_free::{io::Io, vocab::Yields};
 use io_http::{
-    coroutine::*,
-    rfc9110::{request::HttpRequest, send::HttpSendOutput},
-    rfc9112::send::{Http11Send, Http11SendError},
-};
-use log::trace;
-use thiserror::Error;
-
-use crate::{
-    coroutine::*,
-    rfc4918::{
-        WebdavMultistatusParseError,
-        coroutine::WebdavRedirectYield,
-        send::{WebdavSendOk, invalid_header},
-        summarized,
+    coroutine::{
+        HttpRedirectDecide, HttpRedirectDecision, HttpSend, HttpSendError, HttpSendParams,
+        http_redirect_follow, http_send,
     },
+    rfc3986::redact::HttpUrlLog,
+    rfc9110::{request::HttpRequest, response::HttpResponse, send::HttpRedirect},
 };
+use log::{debug, trace};
+use thiserror::Error;
+use url::Url;
+
+use crate::rfc4918::{
+    WebdavMultistatusParseError,
+    send::{invalid_header, status_debug},
+    summarized,
+};
+
+/// How many redirects [`webdav_follow_redirects`] follows, when its host
+/// decides to follow them.
+pub const WEBDAV_DISCOVERY_MAX_REDIRECTS: usize = 5;
+
+/// Successful terminal output of a redirect-aware send: the response, its
+/// body and the URL the request ended at.
+///
+/// Its [`Debug`](fmt::Debug) shows the URL through io-http's [`HttpUrlLog`].
+pub struct WebdavFollowRedirectsOk<T> {
+    /// The URL the response answers: the request's own, or the target of the
+    /// last redirect followed. A relative href of the response resolves
+    /// against it (RFC 4918 §8.3).
+    pub url: Url,
+    /// The HTTP response head (status line and headers), its body moved to
+    /// [`body`](Self::body).
+    pub response: HttpResponse,
+    /// The coroutine-specific parsed body.
+    pub body: T,
+}
+
+impl<T: fmt::Debug> fmt::Debug for WebdavFollowRedirectsOk<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebdavFollowRedirectsOk")
+            .field("url", &HttpUrlLog(self.url.as_str()))
+            .field("response", &self.response)
+            .field("body", &self.body)
+            .finish()
+    }
+}
 
 /// Failure causes during a redirect-aware WebDAV send.
-#[derive(Debug, Error)]
+///
+/// Its [`Debug`](fmt::Debug) shows the URL of an unexpected redirect as its
+/// [`Display`](fmt::Display) does, through io-http's [`HttpUrlLog`].
+#[derive(Error)]
 pub enum WebdavFollowRedirectsError {
     /// The server returned a non-2xx, non-redirect HTTP status. The body is
     /// kept verbatim but renders as a summary.
@@ -100,6 +128,12 @@ pub enum WebdavFollowRedirectsError {
         /// The response body, verbatim.
         body: String,
     },
+    /// The server redirected and the redirect was not followed: the host
+    /// decided to stop (the default), the request was of no safe method, or
+    /// past [`WEBDAV_DISCOVERY_MAX_REDIRECTS`]. This URL is the redirect
+    /// target, for the caller to retry there.
+    #[error("WebDAV server returned unexpected redirect to {}", HttpUrlLog(.0.as_str()))]
+    UnexpectedRedirect(Url),
     /// The value of the named request header carries a control character,
     /// which could end its line; nothing was sent.
     #[error("WebDAV request header {0} carries a control character")]
@@ -107,87 +141,82 @@ pub enum WebdavFollowRedirectsError {
     /// The multistatus body could not be parsed.
     #[error(transparent)]
     Multistatus(#[from] WebdavMultistatusParseError),
-    /// The underlying HTTP/1.1 send failed.
-    #[error(transparent)]
-    Send(#[from] Http11SendError),
+    /// The HTTP exchange failed.
+    #[error("WebDAV send failed: {0}")]
+    Send(#[from] HttpSendError),
 }
 
-/// I/O-free coroutine that sends a WebDAV request, surfaces 3xx redirects via
-/// [`WebdavRedirectYield::WantsRedirect`] and returns the success body as raw
-/// bytes.
-#[derive(Debug)]
-pub struct WebdavFollowRedirects {
-    state: State,
-}
-
-impl WebdavFollowRedirects {
-    /// Builds a new redirect-aware send coroutine. `request` must already carry
-    /// its body bytes.
-    ///
-    /// A request whose header value carries a control character is never
-    /// sent: the coroutine completes with
-    /// [`WebdavFollowRedirectsError::InvalidHeader`].
-    pub fn new(request: HttpRequest) -> Self {
-        let state = match invalid_header(&request) {
-            Some(name) => State::Reject(name.to_string()),
-            None => State::Send(Http11Send::new(request)),
-        };
-
-        Self { state }
-    }
-}
-
-impl WebdavCoroutine for WebdavFollowRedirects {
-    type Yield = WebdavRedirectYield;
-    type Return = Result<WebdavSendOk<Vec<u8>>, WebdavFollowRedirectsError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::Send(send) => {
-                let out = match send.resume(arg) {
-                    HttpCoroutineState::Yielded(y) => {
-                        return WebdavCoroutineState::Yielded(y.into());
-                    }
-                    HttpCoroutineState::Complete(Err(err)) => {
-                        return WebdavCoroutineState::Complete(Err(err.into()));
-                    }
-                    HttpCoroutineState::Complete(Ok(out)) => out,
-                };
-
-                let HttpSendOutput {
-                    mut response,
-                    keep_alive,
-                    ..
-                } = out;
-
-                if !response.status.is_success() {
-                    let body = String::from_utf8_lossy(&response.body).into_owned();
-                    let err = WebdavFollowRedirectsError::HttpStatus {
-                        status: *response.status,
-                        body,
-                    };
-                    return WebdavCoroutineState::Complete(Err(err));
-                }
-
-                let body = mem::take(&mut response.body);
-                WebdavCoroutineState::Complete(Ok(WebdavSendOk {
-                    response,
-                    keep_alive,
-                    body,
-                }))
-            }
-            State::Reject(name) => {
-                let err = WebdavFollowRedirectsError::InvalidHeader(mem::take(name));
-                WebdavCoroutineState::Complete(Err(err))
-            }
+impl fmt::Debug for WebdavFollowRedirectsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HttpStatus { status, body } => status_debug(f, "HttpStatus", *status, body),
+            Self::UnexpectedRedirect(url) => f
+                .debug_tuple("UnexpectedRedirect")
+                .field(&HttpUrlLog(url.as_str()))
+                .finish(),
+            Self::InvalidHeader(name) => f.debug_tuple("InvalidHeader").field(name).finish(),
+            Self::Multistatus(err) => f.debug_tuple("Multistatus").field(err).finish(),
+            Self::Send(err) => f.debug_tuple("Send").field(err).finish(),
         }
     }
 }
 
-#[derive(Debug)]
-#[allow(clippy::large_enum_variant)]
-enum State {
-    Send(Http11Send),
-    Reject(String),
+/// Sends `request`, which already carries its body bytes, asking the host to
+/// decide each redirect, and returns the success body as raw bytes beside the
+/// URL the request ended at.
+///
+/// A redirect asks [`HttpRedirectDecide`] proposing
+/// [`HttpRedirectDecision::Stop`], and is followed as the host decides,
+/// [`WEBDAV_DISCOVERY_MAX_REDIRECTS`] times at most; one not followed fails
+/// with [`WebdavFollowRedirectsError::UnexpectedRedirect`]. A request whose
+/// header value carries a control character is never sent.
+pub async fn webdav_follow_redirects<V>(
+    io: Io<V>,
+    request: HttpRequest,
+) -> Result<WebdavFollowRedirectsOk<Vec<u8>>, WebdavFollowRedirectsError>
+where
+    V: Yields<HttpSend> + Yields<HttpRedirectDecide>,
+{
+    if let Some(name) = invalid_header(&request) {
+        return Err(WebdavFollowRedirectsError::InvalidHeader(name.to_string()));
+    }
+
+    let mut send = HttpSendParams::new(request);
+    let mut redirects = 0;
+
+    loop {
+        debug!("send WebDAV {} discovery request", send.request.method);
+        trace!("request url: {}", HttpUrlLog(send.request.url.as_str()));
+
+        let mut response = http_send(io, send.clone()).await?;
+
+        if let Some(redirect) = HttpRedirect::from_response(&send.request.url, &response) {
+            if redirects < WEBDAV_DISCOVERY_MAX_REDIRECTS {
+                let stop = |_: &HttpRedirect| HttpRedirectDecision::Stop;
+                let next = http_redirect_follow(io, &send, &response, stop).await;
+
+                if let Some(next) = next {
+                    redirects += 1;
+                    send = next;
+                    continue;
+                }
+            }
+
+            return Err(WebdavFollowRedirectsError::UnexpectedRedirect(redirect.url));
+        }
+
+        if !response.status.is_success() {
+            let body = String::from_utf8_lossy(&response.body).into_owned();
+            let status = *response.status;
+            return Err(WebdavFollowRedirectsError::HttpStatus { status, body });
+        }
+
+        let body = mem::take(&mut response.body);
+        let url = send.request.url;
+        return Ok(WebdavFollowRedirectsOk {
+            url,
+            response,
+            body,
+        });
+    }
 }

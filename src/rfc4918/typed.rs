@@ -19,8 +19,8 @@
 //! - a tuple reads the children of an element, an enum its first child by
 //!   name, and a sequence below the field level its children, enums by name.
 //!
-//! [`WebdavPropfind`](crate::rfc4918::propfind::WebdavPropfind) and
-//! [`WebdavReport`](crate::rfc4918::report::WebdavReport) parse into a
+//! [`webdav_propfind`](crate::rfc4918::propfind::webdav_propfind) and
+//! [`webdav_report`](crate::rfc4918::report::webdav_report) parse into a
 //! [`WebdavMultistatusOf`] when asked to; [`parse_multistatus_as`] parses a
 //! body at hand, borrowing from it where `P` does.
 

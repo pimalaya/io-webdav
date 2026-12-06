@@ -6,94 +6,57 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "std")]
+//! # fn main() {
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4918::WebdavAuth,
-//!     rfc6352::addressbook::{CarddavAddressbook, create::CarddavAddressbookCreate},
+//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     rfc6352::addressbook::{
+//!         CarddavAddressbook, create::carddav_addressbook_create,
+//!     },
 //! };
 //! use url::Url;
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
 //! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
+//! let opts = Default::default();
+//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
+//!
 //! let addressbook = CarddavAddressbook {
-//!     id: "contacts".into(),
-//!     display_name: Some("Contacts".into()),
+//!     id: "family".into(),
 //!     ..Default::default()
 //! };
-//! let mut coroutine =
-//!     CarddavAddressbookCreate::new(&base_url, &auth, "io-webdav", "/dav/addressbooks/", &addressbook);
-//! let mut arg = None;
 //!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(_)) => break,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! }
+//! let home = "/dav/addressbooks/alice/";
+//! let create = carddav_addressbook_create(
+//!     IO, &base_url, None, "io-webdav", home, &addressbook,
+//! );
+//! client.run(create).unwrap();
+//! # }
+//! # #[cfg(not(feature = "std"))]
+//! # fn main() {}
 //! ```
 
-use log::trace;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
+use secrecy::SecretString;
 use url::Url;
 
 use crate::{
-    coroutine::*,
-    rfc4918::{WebdavAuth, mkcol::WebdavMkcol, send::WebdavSendError},
+    rfc4918::{mkcol::webdav_mkcol, send::WebdavSendError},
     rfc6352::addressbook::{ADDRESSBOOK, CarddavAddressbook, join_path, property_set},
 };
 
-/// Coroutine that creates an addressbook collection.
-#[derive(Debug)]
-pub struct CarddavAddressbookCreate {
-    state: State,
-}
-
-impl CarddavAddressbookCreate {
-    /// Builds a new `create-addressbook` coroutine.
-    pub fn new(
-        base_url: &Url,
-        auth: &WebdavAuth,
-        user_agent: &str,
-        home_set_path: &str,
-        addressbook: &CarddavAddressbook,
-    ) -> Self {
-        let path = join_path(home_set_path, &addressbook.id);
-        let set = property_set(addressbook);
-        let mkcol = WebdavMkcol::new(base_url, auth, user_agent, &path, &[ADDRESSBOOK], &set);
-        Self {
-            state: State::WebdavMkcol(mkcol),
-        }
-    }
-}
-
-impl WebdavCoroutine for CarddavAddressbookCreate {
-    type Yield = WebdavYield;
-    type Return = Result<(), WebdavSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::WebdavMkcol(mkcol) => mkcol.resume(arg),
-        }
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    WebdavMkcol(WebdavMkcol),
+/// Creates an addressbook collection at `home_set_path` joined with
+/// `addressbook.id`.
+pub async fn carddav_addressbook_create<V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    home_set_path: &str,
+    addressbook: &CarddavAddressbook,
+) -> Result<(), WebdavSendError> {
+    let path = join_path(home_set_path, &addressbook.id);
+    let set = property_set(addressbook);
+    let types = [ADDRESSBOOK];
+    webdav_mkcol(io, base_url, http_auth, user_agent, &path, &types, &set).await
 }

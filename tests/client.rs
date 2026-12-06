@@ -1,24 +1,27 @@
-//! Offline coverage of the standard blocking client: every method is run
-//! against a scripted stream replaying canned HTTP responses, plus local TCP
-//! listeners for the connect flow.
+//! Offline coverage of the client surfaces: every method of the trait pair is
+//! run against canned HTTP responses, through io-http's layer over a scripted
+//! network host, plus local TCP listeners for the std client.
 
-#![cfg(feature = "std")]
+#![cfg(feature = "client")]
 
 mod common;
 
-use std::{
-    collections::VecDeque,
-    io::{Error as IoError, Read, Result as IoResult, Write},
-    net::TcpListener,
-};
+use std::{collections::VecDeque, future::Future};
 
 use common::*;
+use io_free::net::NetError;
+use io_http::{
+    client::HttpClientError,
+    coroutine::{HttpOutput, HttpRedirectDecision, HttpSendError, HttpYield},
+    rfc9112::send::Http11SendError,
+};
 use io_webdav::{
-    client::{WebdavClientStd, WebdavClientStdError},
+    client::{WebdavClient, WebdavClientAsync, WebdavClientError, WebdavContext},
     rfc4791::calendar::{CaldavCalendar, CaldavCalendarPatch},
     rfc4918::{
-        RESOURCETYPE, WebdavAuth, WebdavIdError, WebdavMultistatus, encode_id,
-        propfind::WebdavPropfind, report::WebdavReport, send::WebdavSendError,
+        RESOURCETYPE, WebdavIdError, WebdavMultistatus, encode_id,
+        follow_redirects::WebdavFollowRedirectsError, propfind::webdav_propfind,
+        report::webdav_report, send::WebdavSendError,
     },
     rfc6352::{
         addressbook::{CarddavAddressbook, CarddavAddressbookPatch},
@@ -26,59 +29,31 @@ use io_webdav::{
     },
     rfc6578::sync_collection::WebdavSyncCollectionOptions,
 };
+use secrecy::SecretString;
 use url::Url;
 
-/// Stream replaying canned HTTP responses: each read pops and serves the next
-/// response whole; writes are accepted and discarded.
-struct ScriptedStream {
-    responses: VecDeque<Vec<u8>>,
+/// A client answering its requests through io-http's layer over a scripted
+/// network host, keeping the bytes written.
+struct Scripted {
+    wire: Wire,
+    context: WebdavContext,
 }
 
-impl ScriptedStream {
-    fn new(responses: impl IntoIterator<Item = Vec<u8>>) -> Self {
-        Self {
-            responses: responses.into_iter().collect(),
-        }
-    }
-}
-
-impl Read for ScriptedStream {
-    fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
-        let Some(response) = self.responses.pop_front() else {
-            return Ok(0);
-        };
-        assert!(response.len() <= buf.len(), "scripted response too large");
-        buf[..response.len()].copy_from_slice(&response);
-        Ok(response.len())
-    }
-}
-
-impl Write for ScriptedStream {
-    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
-        Ok(buf.len())
+impl WebdavClient for Scripted {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, WebdavClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        WebdavClientError: From<E>,
+    {
+        Ok(self.wire.run(coroutine)?)
     }
 
-    fn flush(&mut self) -> IoResult<()> {
-        Ok(())
-    }
-}
-
-/// Stream failing every read, to surface I/O errors out of the client.
-struct FailingStream;
-
-impl Read for FailingStream {
-    fn read(&mut self, _: &mut [u8]) -> IoResult<usize> {
-        Err(IoError::other("scripted read failure"))
-    }
-}
-
-impl Write for FailingStream {
-    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
-        Ok(buf.len())
+    fn context(&self) -> &WebdavContext {
+        &self.context
     }
 
-    fn flush(&mut self) -> IoResult<()> {
-        Ok(())
+    fn context_mut(&mut self) -> &mut WebdavContext {
+        &mut self.context
     }
 }
 
@@ -86,17 +61,31 @@ fn base() -> Url {
     Url::parse("https://dav.example.org/").unwrap()
 }
 
+/// Client with nothing discovered, answering with `responses`.
+fn scripted(responses: impl IntoIterator<Item = Vec<u8>>) -> Scripted {
+    Scripted {
+        wire: Wire::new(responses),
+        context: WebdavContext::new(base(), None),
+    }
+}
+
 /// Client with the whole discovery state pre-cached, so each method consumes
 /// exactly one scripted response.
-fn discovered_client(responses: Vec<Vec<u8>>) -> WebdavClientStd {
-    WebdavClientStd::from_parts(
-        ScriptedStream::new(responses),
-        WebdavAuth::None,
-        base(),
-        Some(Url::parse("https://dav.example.org/principals/alice/").unwrap()),
-        Some(Url::parse("https://dav.example.org/dav/calendars/").unwrap()),
-        Some(Url::parse("https://dav.example.org/dav/books/").unwrap()),
-    )
+fn discovered_client(responses: Vec<Vec<u8>>) -> Scripted {
+    let mut client = recording_client(responses);
+    let principal = Url::parse("https://dav.example.org/principals/alice/").unwrap();
+    client.context.principal_url = Some(principal);
+    client
+}
+
+/// Client with both home sets cached, answering with `responses`.
+fn recording_client(responses: Vec<Vec<u8>>) -> Scripted {
+    let mut client = scripted(responses);
+    let calendars = Url::parse("https://dav.example.org/dav/calendars/").unwrap();
+    let books = Url::parse("https://dav.example.org/dav/books/").unwrap();
+    client.context.calendar_home_set = Some(calendars);
+    client.context.addressbook_home_set = Some(books);
+    client
 }
 
 const PRINCIPAL_XML: &str = r#"<d:multistatus xmlns:d="DAV:">
@@ -219,13 +208,16 @@ const SYNC_XML: &str = r#"<d:multistatus xmlns:d="DAV:">
 
 // --- construction and options ---
 
+#[cfg(feature = "std")]
 #[test]
 fn new_applies_the_default_options() {
-    let client = WebdavClientStd::new(ScriptedStream::new([]), WebdavAuth::None, base());
-    assert!(client.user_agent.starts_with("io-webdav/"));
-    assert!(client.principal_url.is_none());
-    assert!(client.calendar_home_set.is_none());
-    assert!(client.addressbook_home_set.is_none());
+    use io_webdav::client::WebdavClientStd;
+
+    let client = WebdavClientStd::new(base(), None, Default::default());
+    assert!(client.context.user_agent.starts_with("io-webdav/"));
+    assert!(client.context.principal_url.is_none());
+    assert!(client.context.calendar_home_set.is_none());
+    assert!(client.context.addressbook_home_set.is_none());
 
     let debug = format!("{client:?}");
     assert!(debug.contains("https://dav.example.org/"));
@@ -234,95 +226,243 @@ fn new_applies_the_default_options() {
 
 #[test]
 fn auth_returns_the_active_scheme() {
-    let auth = basic_auth("alice", "secret");
-    let client = WebdavClientStd::new(ScriptedStream::new([]), auth, base());
-    assert!(matches!(client.auth(), WebdavAuth::Basic(_)));
+    let mut client = scripted([]);
+    assert!(client.http_auth().is_none());
+
+    client.context.http_auth = Some(basic_auth("alice", "secret"));
+    let auth = client.http_auth().map(secrecy::ExposeSecret::expose_secret);
+    assert_eq!(auth, Some("Basic YWxpY2U6c2VjcmV0"));
 }
 
+/// Every request carries the credential, discovery included.
 #[test]
-fn set_stream_swaps_the_transport() {
-    let mut client = WebdavClientStd::new(FailingStream, WebdavAuth::None, base());
-    client.principal_url = Some(Url::parse("https://dav.example.org/principals/alice/").unwrap());
-    client.set_stream(ScriptedStream::new([multistatus_response(
-        CALENDAR_HOME_XML,
-    )]));
+fn every_request_carries_the_credential() {
+    let mut client = scripted([
+        multistatus_response(PRINCIPAL_XML),
+        multistatus_response(CALENDAR_HOME_XML),
+        multistatus_response(CALENDARS_XML),
+    ]);
+    client.context.http_auth = Some(bearer_auth("t0ken"));
 
-    let home = client.calendar_home_set().expect("home-set discovery");
-    assert_eq!(home.as_str(), "https://dav.example.org/dav/calendars/");
+    client.calendar_home_set().expect("discovery");
+    client.calendar_list().expect("list calendars");
+
+    let written = client.wire.written_lowercase();
+    assert_eq!(
+        written
+            .matches("\r\nauthorization: bearer t0ken\r\n")
+            .count(),
+        3
+    );
 }
 
-// --- connect ---
+/// A client giving its credential through an `http_auth` of its own, the
+/// context holding none.
+struct Overriding {
+    inner: Scripted,
+    http_auth: SecretString,
+}
 
-#[cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
+impl WebdavClient for Overriding {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, WebdavClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        WebdavClientError: From<E>,
+    {
+        self.inner.run(coroutine)
+    }
+
+    fn context(&self) -> &WebdavContext {
+        &self.inner.context
+    }
+
+    fn context_mut(&mut self) -> &mut WebdavContext {
+        &mut self.inner.context
+    }
+
+    fn http_auth(&self) -> Option<&SecretString> {
+        Some(&self.http_auth)
+    }
+}
+
+/// Every request carries what `http_auth` gives, an implementor overriding
+/// it included: the discovery and the methods read the accessor, not the
+/// context.
 #[test]
-fn connect_opens_plain_tcp_for_http() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
-    let port = listener.local_addr().unwrap().port();
-    let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+fn every_request_carries_what_http_auth_gives() {
+    let mut client = Overriding {
+        inner: scripted([
+            multistatus_response(PRINCIPAL_XML),
+            multistatus_response(CALENDAR_HOME_XML),
+            multistatus_response(CALENDARS_XML),
+        ]),
+        http_auth: bearer_auth("xyz"),
+    };
 
-    let client = WebdavClientStd::connect(&url, WebdavAuth::None, Default::default())
-        .expect("plain TCP connect");
-    assert_eq!(client.base_url, url);
+    client.calendar_home_set().expect("discovery");
+    client.calendar_list().expect("list calendars");
+
+    let written = client.inner.wire.written_lowercase();
+    let auth = "\r\nauthorization: bearer xyz\r\n";
+    assert_eq!(written.matches(auth).count(), 3, "{written}");
 }
 
-#[cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
+/// The context and the std client show their URLs redacted, and never the
+/// credential.
+#[test]
+fn the_context_debug_redacts_urls_and_the_credential() {
+    let base = Url::parse("https://alice:hunter2@dav.example.org/dav/?token=s3cr3t").unwrap();
+    let mut context = WebdavContext::new(base, Some(basic_auth("alice", "secret")));
+    context.principal_url = Some(Url::parse("https://dav.example.org/p/?key=abc123").unwrap());
+
+    let debug = format!("{context:?}");
+    for secret in ["hunter2", "s3cr3t", "abc123", "YWxpY2U6c2VjcmV0"] {
+        assert!(!debug.contains(secret), "{debug}");
+    }
+    assert!(debug.contains("dav.example.org"), "{debug}");
+
+    #[cfg(feature = "std")]
+    {
+        use io_webdav::client::WebdavClientStd;
+
+        let client = WebdavClientStd::from_parts(context, Default::default());
+        let debug = format!("{client:?}");
+        for secret in ["hunter2", "s3cr3t", "abc123", "YWxpY2U6c2VjcmV0"] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
+    }
+}
+
+/// The std client offers `http/1.1` through ALPN unless the options name
+/// protocols of their own, which replace it.
+#[cfg(feature = "std")]
+#[test]
+fn std_client_offers_http11_unless_the_options_name_protocols() {
+    use io_webdav::client::{WebdavClientStd, WebdavClientStdOptions};
+
+    let mut client = WebdavClientStd::new(base(), None, Default::default());
+    assert_eq!(client.http().layer().alpn, ["http/1.1"]);
+    assert_eq!(WebdavClientStd::default_alpn(), ["http/1.1"]);
+
+    let mut opts = WebdavClientStdOptions::default();
+    opts.tls.rustls.alpn = vec!["h2".to_string()];
+    let mut client = WebdavClientStd::new(base(), None, opts);
+    assert_eq!(client.http().layer().alpn, ["h2"]);
+}
+
+/// The std client waits 60 s for a read by default, as the family does.
+#[cfg(feature = "std")]
+#[test]
+fn std_client_reads_with_a_deadline() {
+    use std::time::Duration;
+
+    use io_webdav::client::{WebdavClientStd, WebdavClientStdOptions};
+
+    let opts = WebdavClientStdOptions::default();
+    assert_eq!(opts.read_timeout, Some(Duration::from_secs(60)));
+
+    let opts = WebdavClientStdOptions {
+        read_timeout: Some(Duration::from_secs(5)),
+        ..Default::default()
+    };
+    let mut client = WebdavClientStd::new(base(), None, opts);
+    assert_eq!(client.http().read_timeout, Some(Duration::from_secs(5)));
+}
+
+/// A base URL with no host (no `http` URL lacks one, the URL parser refusing
+/// it) is refused at the first request, no connection asked, and reads as no
+/// network failure.
 #[test]
 fn connect_rejects_hostless_urls() {
-    let url = Url::parse("data:,x").unwrap();
-    let err = WebdavClientStd::connect(&url, WebdavAuth::None, Default::default()).unwrap_err();
-    assert!(matches!(err, WebdavClientStdError::UrlMissingHost(_)));
+    let mut client = scripted([]);
+    client.context.base_url = Url::parse("data:,x").unwrap();
+
+    let err = client.current_user_principal().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            WebdavClientError::WebdavFollowRedirects(WebdavFollowRedirectsError::Send(
+                HttpSendError::UrlUnsupportedScheme(_)
+            ))
+        ),
+        "{err:?}"
+    );
+    assert!(err.http_send_error().is_none());
+    assert_eq!(client.wire.connects, 0);
 }
 
-#[cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
 #[test]
 fn connect_rejects_unsupported_schemes() {
-    let url = Url::parse("ftp://dav.example.org/").unwrap();
-    let err = WebdavClientStd::connect(&url, WebdavAuth::None, Default::default()).unwrap_err();
-    let WebdavClientStdError::UrlUnsupportedScheme(_, scheme) = err else {
+    let mut client = scripted([]);
+    client.context.base_url = Url::parse("ftp://dav.example.org/").unwrap();
+
+    let err = client.current_user_principal().unwrap_err();
+    let WebdavClientError::WebdavFollowRedirects(WebdavFollowRedirectsError::Send(
+        HttpSendError::UrlUnsupportedScheme(scheme),
+    )) = err
+    else {
         panic!("expected UrlUnsupportedScheme, got {err:?}");
     };
     assert_eq!(scheme, "ftp");
+    assert_eq!(client.wire.connects, 0);
 }
 
-#[cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
+/// The std client opens plain TCP for an `http` base URL.
+#[cfg(feature = "std")]
+#[test]
+fn connect_opens_plain_tcp_for_http() {
+    use std::{io::Write, net::TcpListener};
+
+    use io_webdav::client::WebdavClientStd;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let line = read_request(&mut stream);
+        let reply = multistatus_response(PRINCIPAL_XML);
+        stream.write_all(&reply).unwrap();
+        line
+    });
+
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+    let mut client = WebdavClientStd::new(url, None, Default::default());
+    let principal = client.current_user_principal().expect("discovery over TCP");
+
+    assert_eq!(principal.path(), "/principals/alice/");
+    assert_eq!(server.join().unwrap(), "propfind / http/1.1");
+}
+
+/// The std client fails an `https` request whose connection is refused as
+/// `HttpSendError::Connect`, a network failure to retry later, no byte of
+/// it written. The name is master's, whose test bound the refused port for
+/// its TLS connect to fail fast: no TLS handshake is reached, so the test
+/// covers the refused connection, not a TLS failure.
+#[cfg(feature = "std")]
 #[test]
 fn connect_surfaces_tls_failures() {
-    // NOTE: bind then drop a listener to obtain a port that refuses the
-    // connection, so the TLS connect fails fast instead of hanging.
+    use std::net::TcpListener;
+
+    use io_webdav::client::WebdavClientStd;
+
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
     let port = listener.local_addr().unwrap().port();
     drop(listener);
 
     let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
-    let result = WebdavClientStd::connect(&url, WebdavAuth::None, Default::default());
-    assert!(result.is_err(), "expected the TLS connect to fail");
+    let mut client = WebdavClientStd::new(url, None, Default::default());
+    let err = client.current_user_principal().unwrap_err();
+    assert!(
+        matches!(err.http_send_error(), Some(HttpSendError::Connect(_))),
+        "{err:?}"
+    );
 }
 
 // --- discovery ---
 
 #[test]
 fn current_user_principal_discovers_then_caches() {
-    let mut client = WebdavClientStd::new(
-        ScriptedStream::new([multistatus_response(PRINCIPAL_XML)]),
-        WebdavAuth::None,
-        base(),
-    );
+    let mut client = scripted([multistatus_response(PRINCIPAL_XML)]);
 
     let principal = client.current_user_principal().expect("discovery");
     assert_eq!(
@@ -338,54 +478,17 @@ fn current_user_principal_discovers_then_caches() {
 #[test]
 fn current_user_principal_fails_on_an_empty_multistatus() {
     let empty = multistatus_response("<d:multistatus xmlns:d=\"DAV:\"/>");
-    let mut client = WebdavClientStd::new(ScriptedStream::new([empty]), WebdavAuth::None, base());
+    let mut client = scripted([empty]);
     let err = client.current_user_principal().unwrap_err();
-    assert!(matches!(err, WebdavClientStdError::MissingPrincipal));
-}
-
-#[test]
-fn discovery_redirects_surface_as_unexpected_with_the_target() {
-    let redirect = http_response("301 Moved Permanently", &[("Location", "/dav/")], "");
-    let mut client =
-        WebdavClientStd::new(ScriptedStream::new([redirect]), WebdavAuth::None, base());
-    let err = client.current_user_principal().unwrap_err();
-    let WebdavClientStdError::UnexpectedRedirect(url) = err else {
-        panic!("expected UnexpectedRedirect, got {err:?}");
-    };
-    assert_eq!(url.as_str(), "https://dav.example.org/dav/");
-}
-
-#[test]
-fn home_set_discovery_redirects_surface_as_unexpected() {
-    let redirect = || http_response("301 Moved Permanently", &[("Location", "/dav/")], "");
-
-    let mut client = WebdavClientStd::new(
-        ScriptedStream::new([multistatus_response(PRINCIPAL_XML), redirect()]),
-        WebdavAuth::None,
-        base(),
-    );
-    let err = client.calendar_home_set().unwrap_err();
-    assert!(matches!(err, WebdavClientStdError::UnexpectedRedirect(_)));
-
-    let mut client = WebdavClientStd::new(
-        ScriptedStream::new([multistatus_response(PRINCIPAL_XML), redirect()]),
-        WebdavAuth::None,
-        base(),
-    );
-    let err = client.addressbook_home_set().unwrap_err();
-    assert!(matches!(err, WebdavClientStdError::UnexpectedRedirect(_)));
+    assert!(matches!(err, WebdavClientError::MissingPrincipal));
 }
 
 #[test]
 fn calendar_home_set_runs_the_full_discovery_then_caches() {
-    let mut client = WebdavClientStd::new(
-        ScriptedStream::new([
-            multistatus_response(PRINCIPAL_XML),
-            multistatus_response(CALENDAR_HOME_XML),
-        ]),
-        WebdavAuth::None,
-        base(),
-    );
+    let mut client = scripted([
+        multistatus_response(PRINCIPAL_XML),
+        multistatus_response(CALENDAR_HOME_XML),
+    ]);
 
     let home = client.calendar_home_set().expect("discovery");
     assert_eq!(home.as_str(), "https://dav.example.org/dav/calendars/");
@@ -394,28 +497,20 @@ fn calendar_home_set_runs_the_full_discovery_then_caches() {
 
 #[test]
 fn calendar_home_set_fails_on_an_empty_multistatus() {
-    let mut client = WebdavClientStd::new(
-        ScriptedStream::new([
-            multistatus_response(PRINCIPAL_XML),
-            multistatus_response("<d:multistatus xmlns:d=\"DAV:\"/>"),
-        ]),
-        WebdavAuth::None,
-        base(),
-    );
+    let mut client = scripted([
+        multistatus_response(PRINCIPAL_XML),
+        multistatus_response("<d:multistatus xmlns:d=\"DAV:\"/>"),
+    ]);
     let err = client.calendar_home_set().unwrap_err();
-    assert!(matches!(err, WebdavClientStdError::MissingCalendarHomeSet));
+    assert!(matches!(err, WebdavClientError::MissingCalendarHomeSet));
 }
 
 #[test]
 fn addressbook_home_set_runs_the_full_discovery_then_caches() {
-    let mut client = WebdavClientStd::new(
-        ScriptedStream::new([
-            multistatus_response(PRINCIPAL_XML),
-            multistatus_response(ADDRESSBOOK_HOME_XML),
-        ]),
-        WebdavAuth::None,
-        base(),
-    );
+    let mut client = scripted([
+        multistatus_response(PRINCIPAL_XML),
+        multistatus_response(ADDRESSBOOK_HOME_XML),
+    ]);
 
     let home = client.addressbook_home_set().expect("discovery");
     assert_eq!(home.as_str(), "https://dav.example.org/dav/books/");
@@ -424,107 +519,358 @@ fn addressbook_home_set_runs_the_full_discovery_then_caches() {
 
 #[test]
 fn addressbook_home_set_fails_on_an_empty_multistatus() {
-    let mut client = WebdavClientStd::new(
-        ScriptedStream::new([
-            multistatus_response(PRINCIPAL_XML),
-            multistatus_response("<d:multistatus xmlns:d=\"DAV:\"/>"),
-        ]),
-        WebdavAuth::None,
-        base(),
-    );
+    let mut client = scripted([
+        multistatus_response(PRINCIPAL_XML),
+        multistatus_response("<d:multistatus xmlns:d=\"DAV:\"/>"),
+    ]);
     let err = client.addressbook_home_set().unwrap_err();
-    assert!(matches!(
-        err,
-        WebdavClientStdError::MissingAddressbookHomeSet
-    ));
+    assert!(matches!(err, WebdavClientError::MissingAddressbookHomeSet));
 }
 
 #[test]
 fn methods_require_the_home_set_cache() {
-    let mut client = WebdavClientStd::new(ScriptedStream::new([]), WebdavAuth::None, base());
+    let mut client = scripted([]);
 
     let calendar = CaldavCalendar::default();
     assert!(matches!(
-        client.list_calendars().unwrap_err(),
-        WebdavClientStdError::MissingCalendarHomeSet
+        client.calendar_list().unwrap_err(),
+        WebdavClientError::MissingCalendarHomeSet
     ));
     assert!(matches!(
-        client.create_calendar(&calendar).unwrap_err(),
-        WebdavClientStdError::MissingCalendarHomeSet
+        client.calendar_create(&calendar).unwrap_err(),
+        WebdavClientError::MissingCalendarHomeSet
     ));
     assert!(matches!(
         client
-            .update_calendar(&CaldavCalendarPatch::default())
+            .calendar_update(&CaldavCalendarPatch::default())
             .unwrap_err(),
-        WebdavClientStdError::MissingCalendarHomeSet
+        WebdavClientError::MissingCalendarHomeSet
     ));
     assert!(matches!(
-        client.delete_calendar("personal").unwrap_err(),
-        WebdavClientStdError::MissingCalendarHomeSet
+        client.calendar_delete("personal").unwrap_err(),
+        WebdavClientError::MissingCalendarHomeSet
     ));
     assert!(matches!(
-        client.list_items("personal", "").unwrap_err(),
-        WebdavClientStdError::MissingCalendarHomeSet
+        client.item_list("personal", "").unwrap_err(),
+        WebdavClientError::MissingCalendarHomeSet
     ));
 
     let addressbook = CarddavAddressbook::default();
     assert!(matches!(
-        client.list_addressbooks().unwrap_err(),
-        WebdavClientStdError::MissingAddressbookHomeSet
+        client.addressbook_list().unwrap_err(),
+        WebdavClientError::MissingAddressbookHomeSet
     ));
     assert!(matches!(
-        client.create_addressbook(&addressbook).unwrap_err(),
-        WebdavClientStdError::MissingAddressbookHomeSet
-    ));
-    assert!(matches!(
-        client
-            .update_addressbook(&CarddavAddressbookPatch::default())
-            .unwrap_err(),
-        WebdavClientStdError::MissingAddressbookHomeSet
-    ));
-    assert!(matches!(
-        client.delete_addressbook("contacts").unwrap_err(),
-        WebdavClientStdError::MissingAddressbookHomeSet
+        client.addressbook_create(&addressbook).unwrap_err(),
+        WebdavClientError::MissingAddressbookHomeSet
     ));
     assert!(matches!(
         client
-            .list_cards("contacts", &CarddavCardListOptions::default())
+            .addressbook_update(&CarddavAddressbookPatch::default())
             .unwrap_err(),
-        WebdavClientStdError::MissingAddressbookHomeSet
+        WebdavClientError::MissingAddressbookHomeSet
+    ));
+    assert!(matches!(
+        client.addressbook_delete("contacts").unwrap_err(),
+        WebdavClientError::MissingAddressbookHomeSet
+    ));
+    assert!(matches!(
+        client
+            .card_list("contacts", &CarddavCardListOptions::default())
+            .unwrap_err(),
+        WebdavClientError::MissingAddressbookHomeSet
     ));
 }
 
 #[test]
 fn http_failures_surface_as_send_errors() {
     let mut client = discovered_client(vec![http_response("403 Forbidden", &[], "denied")]);
-    let err = client.list_calendars().unwrap_err();
+    let err = client.calendar_list().unwrap_err();
     assert!(matches!(
         err,
-        WebdavClientStdError::Send(WebdavSendError::HttpStatus { status: 403, .. })
+        WebdavClientError::Send(WebdavSendError::HttpStatus { status: 403, .. })
     ));
 }
 
 #[test]
 fn discovery_http_failures_surface_as_follow_redirects_errors() {
     let forbidden = http_response("403 Forbidden", &[], "denied");
-    let mut client =
-        WebdavClientStd::new(ScriptedStream::new([forbidden]), WebdavAuth::None, base());
+    let mut client = scripted([forbidden]);
     let err = client.current_user_principal().unwrap_err();
-    assert!(matches!(
-        err,
-        WebdavClientStdError::WebdavFollowRedirects(_)
-    ));
+    assert!(matches!(err, WebdavClientError::WebdavFollowRedirects(_)));
 }
 
 #[test]
-fn io_failures_surface_as_io_errors() {
-    let mut client = WebdavClientStd::new(FailingStream, WebdavAuth::None, base());
+fn discovery_redirects_surface_as_unexpected_with_the_target() {
+    let redirect = http_response("301 Moved Permanently", &[("Location", "/dav/")], "");
+    let mut client = scripted([redirect]);
     let err = client.current_user_principal().unwrap_err();
-    assert!(matches!(err, WebdavClientStdError::Io(_)));
+    let WebdavClientError::WebdavFollowRedirects(WebdavFollowRedirectsError::UnexpectedRedirect(
+        url,
+    )) = err
+    else {
+        panic!("expected UnexpectedRedirect, got {err:?}");
+    };
+    assert_eq!(url.as_str(), "https://dav.example.org/dav/");
+}
 
-    client.calendar_home_set = Some(Url::parse("https://dav.example.org/dav/calendars/").unwrap());
-    let err = client.list_calendars().unwrap_err();
-    assert!(matches!(err, WebdavClientStdError::Io(_)));
+#[test]
+fn home_set_discovery_redirects_surface_as_unexpected() {
+    let redirect = || http_response("301 Moved Permanently", &[("Location", "/dav/")], "");
+    let unexpected = |err| {
+        matches!(
+            err,
+            WebdavClientError::WebdavFollowRedirects(
+                WebdavFollowRedirectsError::UnexpectedRedirect(_)
+            )
+        )
+    };
+
+    let mut client = scripted([multistatus_response(PRINCIPAL_XML), redirect()]);
+    assert!(unexpected(client.calendar_home_set().unwrap_err()));
+
+    let mut client = scripted([multistatus_response(PRINCIPAL_XML), redirect()]);
+    assert!(unexpected(client.addressbook_home_set().unwrap_err()));
+}
+
+/// A client whose host decides redirects as its script says: each run answers
+/// with the next replies (io-http's layer left out), every request asked kept.
+struct Deciding {
+    runs: VecDeque<Vec<HttpOutput<'static>>>,
+    asked: Vec<HttpYield>,
+    context: WebdavContext,
+}
+
+impl WebdavClient for Deciding {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, WebdavClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        WebdavClientError: From<E>,
+    {
+        let replies = self.runs.pop_front().unwrap_or_default();
+        let run = script(coroutine, replies);
+        self.asked.extend(run.asked);
+        Ok(run.output?)
+    }
+
+    fn context(&self) -> &WebdavContext {
+        &self.context
+    }
+
+    fn context_mut(&mut self) -> &mut WebdavContext {
+        &mut self.context
+    }
+}
+
+impl Deciding {
+    /// A client sending `t0ken`, answering its runs with `runs`.
+    fn new(runs: impl IntoIterator<Item = Vec<HttpOutput<'static>>>) -> Self {
+        Self {
+            runs: runs.into_iter().collect(),
+            asked: Vec::new(),
+            context: WebdavContext::new(base(), Some(bearer_auth("t0ken"))),
+        }
+    }
+
+    /// Each request sent, its URL and whether it carried the credential.
+    fn sent(&self) -> Vec<(String, bool)> {
+        self.asked
+            .iter()
+            .filter_map(|ask| match ask {
+                HttpYield::Send(params) => Some(&params.request),
+                _ => None,
+            })
+            .map(|request| {
+                let auth = request
+                    .headers
+                    .iter()
+                    .any(|(name, _)| name == "Authorization");
+                (request.url.to_string(), auth)
+            })
+            .collect()
+    }
+}
+
+/// A discovery the host follows to another origin fails naming where it
+/// ended: the client neither goes on there nor back to its base URL, whatever
+/// the host decided for the credential.
+#[test]
+fn a_discovery_followed_to_another_origin_fails_naming_it() {
+    for decision in [
+        HttpRedirectDecision::FollowWithoutAuth,
+        HttpRedirectDecision::FollowWithAuth,
+    ] {
+        let target = "https://other.example.org/dav/";
+        let mut client = Deciding::new([vec![
+            send_with(301, &[("Location", target)]),
+            decide(decision),
+            send(207, PRINCIPAL_XML.as_bytes()),
+        ]]);
+
+        let err = client.calendar_home_set().unwrap_err();
+        let WebdavClientError::DiscoveryRelocated(url) = &err else {
+            panic!("expected DiscoveryRelocated, got {err:?}");
+        };
+        assert_eq!(url.as_str(), target);
+        assert!(err.http_send_error().is_none());
+        assert!(client.context.principal_url.is_none());
+
+        let with_auth = decision == HttpRedirectDecision::FollowWithAuth;
+        let sent = client.sent();
+        let expected = [
+            ("https://dav.example.org/".to_string(), true),
+            (target.to_string(), with_auth),
+        ];
+        assert_eq!(sent, expected);
+    }
+}
+
+/// A home set discovery followed to another origin fails the same way, the
+/// principal cached before it kept.
+#[test]
+fn a_home_set_discovery_followed_to_another_origin_fails_naming_it() {
+    let target = "https://other.example.org/principals/alice/";
+    let mut client = Deciding::new([
+        vec![send(207, PRINCIPAL_XML.as_bytes())],
+        vec![
+            send_with(308, &[("Location", target)]),
+            decide(HttpRedirectDecision::FollowWithoutAuth),
+            send(207, ADDRESSBOOK_HOME_XML.as_bytes()),
+        ],
+    ]);
+
+    let err = client.addressbook_home_set().unwrap_err();
+    assert!(
+        matches!(&err, WebdavClientError::DiscoveryRelocated(url) if url.as_str() == target),
+        "{err:?}"
+    );
+    assert!(client.context.principal_url.is_some());
+    assert!(client.context.addressbook_home_set.is_none());
+    assert_eq!(client.sent().len(), 3);
+}
+
+/// A discovery the host follows on the base URL's origin goes on: the
+/// principal resolves against the redirect target, a relative href included,
+/// and the home set is asked at its path on the base URL.
+#[test]
+fn a_discovery_followed_on_its_origin_goes_on() {
+    let principal = PRINCIPAL_XML.replace("/principals/alice/", "principals/alice/");
+    let mut client = Deciding::new([
+        vec![
+            send_with(301, &[("Location", "/dav/")]),
+            decide(HttpRedirectDecision::FollowWithAuth),
+            send(207, principal.as_bytes()),
+        ],
+        vec![send(207, CALENDAR_HOME_XML.as_bytes())],
+    ]);
+
+    let home = client.calendar_home_set().expect("discovery");
+    assert_eq!(home.as_str(), "https://dav.example.org/dav/calendars/");
+
+    let principal = client.context.principal_url.as_ref().unwrap();
+    assert_eq!(
+        principal.as_str(),
+        "https://dav.example.org/dav/principals/alice/"
+    );
+
+    let urls: Vec<String> = client.sent().into_iter().map(|(url, _)| url).collect();
+    assert_eq!(
+        urls,
+        [
+            "https://dav.example.org/",
+            "https://dav.example.org/dav/",
+            "https://dav.example.org/dav/principals/alice/",
+        ]
+    );
+}
+
+/// A principal the server names on another origin, as iCloud names its
+/// partition host, is no relocation: nothing redirected the discovery, and
+/// the client asks its path on the base URL.
+#[test]
+fn a_principal_named_on_another_origin_is_asked_on_the_base_url() {
+    let partition = "https://p52-dav.example.org/principals/alice/";
+    let principal = PRINCIPAL_XML.replace("/principals/alice/", partition);
+    let mut client = Deciding::new([
+        vec![send(207, principal.as_bytes())],
+        vec![send(207, CALENDAR_HOME_XML.as_bytes())],
+    ]);
+
+    client.calendar_home_set().expect("discovery");
+    let urls: Vec<String> = client.sent().into_iter().map(|(url, _)| url).collect();
+    assert_eq!(
+        urls,
+        [
+            "https://dav.example.org/",
+            "https://dav.example.org/principals/alice/",
+        ]
+    );
+}
+
+/// A relocated discovery prints the URL it ended at as io-http's
+/// `HttpUrlLog` does, in its message and in its `Debug`.
+#[test]
+fn a_relocated_discovery_prints_its_url_redacted() {
+    let url = Url::parse("https://alice:hunter2@other.example.org/dav/?token=s3cr3t").unwrap();
+    let err = WebdavClientError::DiscoveryRelocated(url);
+
+    let shown = format!("{err} {err:?}");
+    assert!(!shown.contains("hunter2"), "{shown}");
+    assert!(!shown.contains("s3cr3t"), "{shown}");
+    assert!(shown.contains("other.example.org"), "{shown}");
+    assert!(shown.contains("DiscoveryRelocated"), "{shown}");
+}
+
+/// A network failure reads as one through the client error, whatever the
+/// method; a failure of WebDAV's own reads as none.
+#[test]
+fn io_failures_surface_as_io_errors() {
+    let reset = || Read::Fail(refused("connection reset"));
+
+    let mut client = Scripted {
+        wire: Wire::steps([reset()]),
+        context: WebdavContext::new(base(), None),
+    };
+    let err = client.current_user_principal().unwrap_err();
+    assert!(
+        matches!(err.http_send_error(), Some(HttpSendError::Net(_))),
+        "{err:?}"
+    );
+
+    let mut client = Scripted {
+        wire: Wire::steps([reset()]),
+        context: WebdavContext::new(base(), None),
+    };
+    client.context.calendar_home_set = Some(base().join("/dav/calendars/").unwrap());
+    let err = client.calendar_list().unwrap_err();
+    assert!(err.http_send_error().is_some(), "{err:?}");
+
+    let mut client = discovered_client(vec![b"".to_vec()]);
+    let err = client
+        .card_sync("contacts", None, Default::default())
+        .unwrap_err();
+    assert!(err.http_send_error().is_some(), "{err:?}");
+
+    let mut client = discovered_client(vec![http_response("403 Forbidden", &[], "")]);
+    let err = client.calendar_list().unwrap_err();
+    assert!(err.http_send_error().is_none(), "{err:?}");
+    assert!(
+        WebdavClientError::MissingPrincipal
+            .http_send_error()
+            .is_none()
+    );
+
+    let transport = HttpClientError::Send(HttpSendError::Net(NetError::Interrupted));
+    let err = WebdavClientError::Transport(Box::new(transport));
+    assert!(matches!(
+        err.http_send_error(),
+        Some(HttpSendError::Net(NetError::Interrupted))
+    ));
+
+    let err = WebdavClientError::Send(WebdavSendError::Send(HttpSendError::Send(
+        Http11SendError::Eof,
+    )));
+    assert!(err.http_send_error().is_some());
 }
 
 // --- CalDAV methods ---
@@ -538,7 +884,7 @@ fn calendar_methods_run_their_coroutines() {
         http_response("204 No Content", &[], ""),
     ]);
 
-    let calendars = client.list_calendars().expect("list calendars");
+    let calendars = client.calendar_list().expect("list calendars");
     assert_eq!(calendars.first().unwrap().id, "personal");
 
     let calendar = CaldavCalendar {
@@ -546,7 +892,7 @@ fn calendar_methods_run_their_coroutines() {
         display_name: Some("Work".into()),
         ..Default::default()
     };
-    client.create_calendar(&calendar).expect("create calendar");
+    client.calendar_create(&calendar).expect("create calendar");
 
     let patch = CaldavCalendarPatch {
         id: "work".into(),
@@ -554,8 +900,8 @@ fn calendar_methods_run_their_coroutines() {
         description: Some(None),
         ..Default::default()
     };
-    client.update_calendar(&patch).expect("update calendar");
-    client.delete_calendar("work").expect("delete calendar");
+    client.calendar_update(&patch).expect("update calendar");
+    client.calendar_delete("work").expect("delete calendar");
 }
 
 #[test]
@@ -571,19 +917,19 @@ fn item_methods_run_their_coroutines() {
         http_response("204 No Content", &[], ""),
     ]);
 
-    let items = client.list_items("personal", "").expect("list items").items;
+    let items = client.item_list("personal", "").expect("list items").items;
     assert_eq!(items.first().unwrap().id, "event-1.ics");
 
-    let refs = client.enum_items("personal", "").expect("enum items");
+    let refs = client.item_enum("personal", "").expect("enum items");
     assert_eq!(refs.refs.first().unwrap().id, "event-1.ics");
 
     let fetched = client
-        .multiget_items("personal", &["event-1.ics"])
+        .item_multiget("personal", &["event-1.ics"])
         .expect("multiget items");
     assert_eq!(fetched.items.len(), 1);
 
     let delta = client
-        .sync_items("personal", None, Default::default())
+        .item_sync("personal", None, Default::default())
         .expect("initial sync");
     assert_eq!(delta.changed.len(), 1);
     assert_eq!(
@@ -592,17 +938,17 @@ fn item_methods_run_their_coroutines() {
     );
 
     let body = client
-        .read_item("personal", "event-1.ics")
+        .item_read("personal", "event-1.ics")
         .expect("read item");
     assert_eq!(body.etag.as_deref(), Some("etag-1"));
 
     let created = client
-        .create_item("personal", "event-1.ics", b"BEGIN:VCALENDAR".to_vec())
+        .item_create("personal", "event-1.ics", b"BEGIN:VCALENDAR".to_vec())
         .expect("create item");
     assert_eq!(created.id, "event-1.ics");
 
     client
-        .update_item(
+        .item_update(
             "personal",
             "event-1.ics",
             b"BEGIN:VCALENDAR".to_vec(),
@@ -610,11 +956,9 @@ fn item_methods_run_their_coroutines() {
         )
         .expect("update item");
     client
-        .delete_item("personal", "event-1.ics", None)
+        .item_delete("personal", "event-1.ics", None)
         .expect("delete item");
 }
-
-// --- CardDAV methods ---
 
 #[test]
 fn addressbook_methods_run_their_coroutines() {
@@ -625,7 +969,7 @@ fn addressbook_methods_run_their_coroutines() {
         http_response("204 No Content", &[], ""),
     ]);
 
-    let addressbooks = client.list_addressbooks().expect("list addressbooks");
+    let addressbooks = client.addressbook_list().expect("list addressbooks");
     assert_eq!(addressbooks.first().unwrap().id, "contacts");
 
     let addressbook = CarddavAddressbook {
@@ -634,7 +978,7 @@ fn addressbook_methods_run_their_coroutines() {
         ..Default::default()
     };
     client
-        .create_addressbook(&addressbook)
+        .addressbook_create(&addressbook)
         .expect("create addressbook");
 
     let patch = CarddavAddressbookPatch {
@@ -643,10 +987,10 @@ fn addressbook_methods_run_their_coroutines() {
         ..Default::default()
     };
     client
-        .update_addressbook(&patch)
+        .addressbook_update(&patch)
         .expect("update addressbook");
     client
-        .delete_addressbook("team")
+        .addressbook_delete("team")
         .expect("delete addressbook");
 }
 
@@ -674,10 +1018,10 @@ fn a_refused_property_fails_the_update() {
         display_name: Some(Some("Renamed".into())),
         ..Default::default()
     };
-    let err = client.update_addressbook(&patch).unwrap_err();
+    let err = client.addressbook_update(&patch).unwrap_err();
     assert!(matches!(
         err,
-        WebdavClientStdError::PropertiesRejected(ref failures) if failures.len() == 1
+        WebdavClientError::PropertiesRejected(ref failures) if failures.len() == 1
     ));
     assert!(err.to_string().contains("displayname (403)"));
 
@@ -687,8 +1031,8 @@ fn a_refused_property_fails_the_update() {
         ..Default::default()
     };
     assert!(matches!(
-        client.update_calendar(&patch).unwrap_err(),
-        WebdavClientStdError::PropertiesRejected(_)
+        client.calendar_update(&patch).unwrap_err(),
+        WebdavClientError::PropertiesRejected(_)
     ));
 }
 
@@ -717,11 +1061,11 @@ fn a_property_the_server_never_mentions_fails_the_update() {
         description: Some(None),
         ..Default::default()
     };
-    let err = client.update_addressbook(&patch).unwrap_err();
+    let err = client.addressbook_update(&patch).unwrap_err();
 
     assert!(matches!(
         err,
-        WebdavClientStdError::PropertiesIgnored(ref ignored) if ignored.len() == 2
+        WebdavClientError::PropertiesIgnored(ref ignored) if ignored.len() == 2
     ));
     assert!(err.to_string().contains("displayname"));
     assert!(err.to_string().contains("addressbook-description"));
@@ -732,11 +1076,11 @@ fn a_property_the_server_never_mentions_fails_the_update() {
         color: Some(None),
         ..Default::default()
     };
-    let err = client.update_calendar(&patch).unwrap_err();
+    let err = client.calendar_update(&patch).unwrap_err();
 
     assert!(matches!(
         err,
-        WebdavClientStdError::PropertiesIgnored(ref ignored) if ignored.len() == 2
+        WebdavClientError::PropertiesIgnored(ref ignored) if ignored.len() == 2
     ));
     assert!(err.to_string().contains("calendar-color"));
     assert!(err.to_string().contains("calendar-description"));
@@ -756,21 +1100,21 @@ fn card_methods_run_their_coroutines() {
     ]);
 
     let cards = client
-        .list_cards("contacts", &CarddavCardListOptions::default())
+        .card_list("contacts", &CarddavCardListOptions::default())
         .expect("list cards")
         .cards;
     assert_eq!(cards.first().unwrap().id, "alice.vcf");
 
-    let refs = client.enum_cards("contacts").expect("enum cards");
+    let refs = client.card_enum("contacts").expect("enum cards");
     assert_eq!(refs.refs.first().unwrap().id, "alice.vcf");
 
     let fetched = client
-        .multiget_cards("contacts", &["alice.vcf"])
+        .card_multiget("contacts", &["alice.vcf"])
         .expect("multiget cards");
     assert_eq!(fetched.cards.len(), 1);
 
     let delta = client
-        .sync_cards("contacts", None, Default::default())
+        .card_sync("contacts", None, Default::default())
         .expect("initial sync");
     assert_eq!(delta.changed.len(), 1);
     assert_eq!(
@@ -779,17 +1123,17 @@ fn card_methods_run_their_coroutines() {
     );
 
     let body = client
-        .read_card("contacts", "alice.vcf")
+        .card_read("contacts", "alice.vcf")
         .expect("read card");
     assert_eq!(body.etag.as_deref(), Some("etag-1"));
 
     let created = client
-        .create_card("contacts", "alice", b"BEGIN:VCARD".to_vec())
+        .card_create("contacts", "alice", b"BEGIN:VCARD".to_vec())
         .expect("create card");
     assert_eq!(created.id, "alice");
 
     client
-        .update_card(
+        .card_update(
             "contacts",
             "alice.vcf",
             b"BEGIN:VCARD".to_vec(),
@@ -797,7 +1141,7 @@ fn card_methods_run_their_coroutines() {
         )
         .expect("update card");
     client
-        .delete_card("contacts", "alice.vcf", None)
+        .card_delete("contacts", "alice.vcf", None)
         .expect("delete card");
 }
 
@@ -836,15 +1180,15 @@ fn listing_caches_the_reports_each_collection_advertises() {
         multistatus_response(calendars),
     ]);
 
-    client.list_addressbooks().expect("list addressbooks");
-    client.list_calendars().expect("list calendars");
+    client.addressbook_list().expect("list addressbooks");
+    client.calendar_list().expect("list calendars");
 
     // NOTE: this is what a consumer reads to pick its enumeration, instead of
     // paying a failed REPORT to learn the same thing.
-    let books = &client.addressbook_reports["contacts"];
+    let books = &client.context.addressbook_reports["contacts"];
     assert!(!books.contains("sync-collection"));
     assert!(books.contains("addressbook-query"));
-    assert!(client.calendar_reports["personal"].contains("sync-collection"));
+    assert!(client.context.calendar_reports["personal"].contains("sync-collection"));
 }
 
 #[test]
@@ -861,7 +1205,7 @@ fn sync_cards_enumerates_with_the_fallback_when_asked() {
     let mut client = discovered_client(vec![multistatus_response(listing)]);
 
     let delta = client
-        .sync_cards(
+        .card_sync(
             "contacts",
             None,
             WebdavSyncCollectionOptions { fallback: true },
@@ -881,14 +1225,14 @@ fn an_unimplemented_report_is_recognised_through_either_path() {
     // NOTE: the enumeration nests its send one level deeper than the query, so
     // a consumer matching one variant alone misses half the refusals.
     let enumerated = client
-        .sync_cards("contacts", None, Default::default())
+        .card_sync("contacts", None, Default::default())
         .unwrap_err();
     assert!(enumerated.is_unsupported_report());
 
-    let queried = client.enum_cards("contacts").unwrap_err();
+    let queried = client.card_enum("contacts").unwrap_err();
     assert!(queried.is_unsupported_report());
 
-    let denied = client.list_addressbooks().unwrap_err();
+    let denied = client.addressbook_list().unwrap_err();
     assert!(
         !denied.is_unsupported_report(),
         "a PROPFIND refusal is not a missing report",
@@ -904,12 +1248,12 @@ fn a_refused_duplicate_uid_is_recognised_on_create_and_update() {
     let mut client = discovered_client(vec![refusal(), refusal(), refusal()]);
 
     let created = client
-        .create_item("personal", "event-1.ics", b"BEGIN:VCALENDAR".to_vec())
+        .item_create("personal", "event-1.ics", b"BEGIN:VCALENDAR".to_vec())
         .unwrap_err();
     assert!(created.is_duplicate_uid());
 
     let updated = client
-        .update_card("contacts", "alice.vcf", b"BEGIN:VCARD".to_vec(), None)
+        .card_update("contacts", "alice.vcf", b"BEGIN:VCARD".to_vec(), None)
         .unwrap_err();
     assert!(updated.is_duplicate_uid());
 
@@ -917,7 +1261,7 @@ fn a_refused_duplicate_uid_is_recognised_on_create_and_update() {
     // conflicts a write meets, and the consumer has nothing to name.
     let mut client = discovered_client(vec![http_response("409 Conflict", &[], "")]);
     let locked = client
-        .create_card("contacts", "alice.vcf", b"BEGIN:VCARD".to_vec())
+        .card_create("contacts", "alice.vcf", b"BEGIN:VCARD".to_vec())
         .unwrap_err();
     assert!(
         !locked.is_duplicate_uid(),
@@ -928,8 +1272,11 @@ fn a_refused_duplicate_uid_is_recognised_on_create_and_update() {
 // --- closed connections ---
 
 /// Reads one HTTP request off `stream`: its head, then the body its
-/// `Content-Length` announces. Returns the request line.
+/// `Content-Length` announces. Returns the request line, lowercased.
+#[cfg(feature = "std")]
 fn read_request(stream: &mut std::net::TcpStream) -> String {
+    use std::io::Read;
+
     let mut raw = Vec::new();
     let mut byte = [0u8; 1];
     while !raw.ends_with(b"\r\n\r\n") {
@@ -948,47 +1295,40 @@ fn read_request(stream: &mut std::net::TcpStream) -> String {
     head.lines().next().unwrap_or_default().to_string()
 }
 
-#[cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
+/// Radicale's shape: a PUT answered with `Connection: close`, the next
+/// request going on a fresh connection.
+#[cfg(feature = "std")]
 #[test]
 fn a_connected_client_resends_a_request_after_the_server_closed() {
-    // NOTE: Radicale's shape: a PUT answered with `Connection: close`, the
-    // next request meeting a closed socket before the server read it.
+    use std::{io::Write, net::TcpListener};
+
+    use io_webdav::client::WebdavClientStd;
+
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
         let (mut first, _) = listener.accept().unwrap();
         let line = read_request(&mut first);
-        first
-            .write_all(&http_response(
-                "201 Created",
-                &[("Connection", "close")],
-                "",
-            ))
-            .unwrap();
+        let closed = http_response("201 Created", &[("Connection", "close")], "");
+        first.write_all(&closed).unwrap();
         drop(first);
 
         let (mut second, _) = listener.accept().unwrap();
         let resent = read_request(&mut second);
-        second
-            .write_all(&http_response("204 No Content", &[], ""))
-            .unwrap();
+        let deleted = http_response("204 No Content", &[], "");
+        second.write_all(&deleted).unwrap();
         (line, resent)
     });
 
     let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
-    let mut client =
-        WebdavClientStd::connect(&url, WebdavAuth::None, Default::default()).expect("connect");
-    client.calendar_home_set = Some(url.join("/dav/calendars/").unwrap());
+    let mut client = WebdavClientStd::new(url.clone(), None, Default::default());
+    client.context.calendar_home_set = Some(url.join("/dav/calendars/").unwrap());
 
     client
-        .create_item("personal", "task-1.ics", b"BEGIN:VCALENDAR".to_vec())
+        .item_create("personal", "task-1.ics", b"BEGIN:VCALENDAR".to_vec())
         .expect("create item");
     client
-        .delete_item("personal", "task-1.ics", None)
+        .item_delete("personal", "task-1.ics", None)
         .expect("delete item on a fresh connection");
 
     let (line, resent) = server.join().unwrap();
@@ -996,223 +1336,198 @@ fn a_connected_client_resends_a_request_after_the_server_closed() {
     assert_eq!(resent, "delete /dav/calendars/personal/task-1.ics http/1.1");
 }
 
-/// Stream whose peer closed: every read ends the stream, every write is lost.
-struct ClosedStream;
-
-impl Read for ClosedStream {
-    fn read(&mut self, _: &mut [u8]) -> IoResult<usize> {
-        Ok(0)
-    }
+/// A client whose server kept the connection alive after `first`, then
+/// answers with `next`.
+fn kept_alive(next: impl IntoIterator<Item = Read>) -> Scripted {
+    let first = Read::Bytes(http_response("201 Created", &[], ""));
+    let mut client = recording_client(Vec::new());
+    client.wire = Wire::steps(std::iter::once(first).chain(next));
+    client
 }
 
-impl Write for ClosedStream {
-    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> IoResult<()> {
-        Ok(())
-    }
+/// Runs the request the server keeps the connection alive after, then a
+/// DELETE, returning the DELETE's result.
+fn delete_after_create(client: &mut Scripted) -> Result<(), WebdavClientError> {
+    client
+        .item_create("personal", "task-0.ics", Vec::new())
+        .expect("create item");
+    client.item_delete("personal", "task-1.ics", None)
 }
 
-/// Stream whose writes fail as on a socket the peer reset.
-struct ResetStream;
-
-impl Read for ResetStream {
-    fn read(&mut self, _: &mut [u8]) -> IoResult<usize> {
-        Err(IoError::from(std::io::ErrorKind::ConnectionReset))
-    }
-}
-
-impl Write for ResetStream {
-    fn write(&mut self, _: &[u8]) -> IoResult<usize> {
-        Err(IoError::from(std::io::ErrorKind::BrokenPipe))
-    }
-
-    fn flush(&mut self) -> IoResult<()> {
-        Ok(())
-    }
-}
-
-/// Stream recording what is written to it into a shared buffer, serving
-/// `responses` as [`ScriptedStream`] does.
-struct RecordingStream {
-    written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    script: ScriptedStream,
-}
-
-impl Read for RecordingStream {
-    fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
-        self.script.read(buf)
-    }
-}
-
-impl Write for RecordingStream {
-    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
-        self.written.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> IoResult<()> {
-        Ok(())
-    }
-}
-
-/// Client over `stream` with its calendar home set cached.
-fn client_over<S: Read + Write + Send + 'static>(stream: S) -> WebdavClientStd {
-    WebdavClientStd::from_parts(
-        stream,
-        WebdavAuth::None,
-        base(),
-        None,
-        Some(Url::parse("https://dav.example.org/dav/calendars/").unwrap()),
-        None,
-    )
-}
-
+/// The server closed the connection it kept alive before reading the next
+/// request: the layer sends it again once, on a new connection.
 #[test]
 fn a_client_given_a_way_to_reconnect_resends_once() {
-    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let reconnects = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let deleted = Read::Bytes(http_response("204 No Content", &[], ""));
+    let mut client = kept_alive([Read::Bytes(Vec::new()), deleted]);
 
-    let mut client = client_over(ClosedStream);
-    let (sink, count) = (written.clone(), reconnects.clone());
-    client.set_reconnect(Box::new(move || {
-        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(Box::new(RecordingStream {
-            written: sink.clone(),
-            script: ScriptedStream::new([http_response("204 No Content", &[], "")]),
-        }))
-    }));
+    delete_after_create(&mut client).expect("delete item on a fresh connection");
+    assert_eq!(client.wire.connects, 2);
 
-    client
-        .delete_item("personal", "task-1.ics", None)
-        .expect("delete item on a fresh connection");
-    assert_eq!(reconnects.load(std::sync::atomic::Ordering::SeqCst), 1);
-    let written = String::from_utf8(written.lock().unwrap().clone()).unwrap();
-    assert!(written.starts_with("DELETE /dav/calendars/personal/task-1.ics HTTP/1.1\r\n"));
+    let written = client.wire.written_lowercase();
+    let delete = "delete /dav/calendars/personal/task-1.ics http/1.1\r\n";
+    assert_eq!(written.matches(delete).count(), 2, "{written}");
 }
 
 #[test]
 fn a_write_meeting_a_reset_socket_is_resent() {
-    let mut client = client_over(ResetStream);
-    client.set_reconnect(Box::new(|| {
-        Ok(Box::new(ScriptedStream::new([http_response(
-            "204 No Content",
-            &[],
-            "",
-        )])))
-    }));
+    let deleted = Read::Bytes(http_response("204 No Content", &[], ""));
+    let mut client = kept_alive([deleted]);
+    client.wire.write_fails = 0;
 
     client
-        .delete_item("personal", "task-1.ics", None)
+        .item_create("personal", "task-0.ics", Vec::new())
+        .expect("create item");
+    client.wire.write_fails = 1;
+    client
+        .item_delete("personal", "task-1.ics", None)
         .expect("delete item on a fresh connection");
+    assert_eq!(client.wire.connects, 2);
 }
 
 #[test]
 fn a_read_meeting_a_reset_socket_is_resent() {
-    /// Accepts writes, then fails the read as a socket the peer reset.
-    struct ResetOnRead;
+    let deleted = Read::Bytes(http_response("204 No Content", &[], ""));
+    let mut client = kept_alive([Read::Fail(refused("connection reset")), deleted]);
 
-    impl Read for ResetOnRead {
-        fn read(&mut self, _: &mut [u8]) -> IoResult<usize> {
-            Err(IoError::from(std::io::ErrorKind::ConnectionReset))
-        }
-    }
-
-    impl Write for ResetOnRead {
-        fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> IoResult<()> {
-            Ok(())
-        }
-    }
-
-    let mut client = client_over(ResetOnRead);
-    client.set_reconnect(Box::new(|| {
-        Ok(Box::new(ScriptedStream::new([http_response(
-            "204 No Content",
-            &[],
-            "",
-        )])))
-    }));
-
-    client
-        .delete_item("personal", "task-1.ics", None)
-        .expect("delete item on a fresh connection");
+    delete_after_create(&mut client).expect("delete item on a fresh connection");
+    assert_eq!(client.wire.connects, 2);
 }
 
 #[test]
 fn a_request_is_resent_once_at_most() {
-    let mut client = client_over(ClosedStream);
-    client.set_reconnect(Box::new(|| Ok(Box::new(ClosedStream))));
+    let mut client = kept_alive([Read::Bytes(Vec::new()), Read::Bytes(Vec::new())]);
 
-    let err = client
-        .delete_item("personal", "task-1.ics", None)
-        .unwrap_err();
-    assert!(err.to_string().contains("EOF"), "{err}");
+    let err = delete_after_create(&mut client).unwrap_err();
+    assert!(err.http_send_error().is_some(), "{err:?}");
+    assert_eq!(client.wire.connects, 2);
 }
 
 #[test]
 fn a_failed_reconnect_surfaces() {
-    let mut client = client_over(ClosedStream);
-    client.set_reconnect(Box::new(|| Err(IoError::other("refused"))));
+    let mut client = kept_alive([Read::Bytes(Vec::new())]);
+    client.wire.max_connects = Some(1);
 
-    let err = client
-        .delete_item("personal", "task-1.ics", None)
-        .unwrap_err();
-    assert!(err.to_string().contains("refused"), "{err}");
+    let err = delete_after_create(&mut client).unwrap_err();
+    assert!(
+        matches!(err.http_send_error(), Some(HttpSendError::Connect(_))),
+        "{err:?}"
+    );
 }
 
+/// A WebDAV write lost on a reused connection fails, sent once: io-http's
+/// layer resends no `PROPPATCH`, where master resent any method. Whether a
+/// write should go again is an open owner question (change coroutine-v2,
+/// tasks.md).
 #[test]
-fn a_client_without_a_way_to_reconnect_surfaces_the_closed_stream() {
-    let mut client = client_over(ClosedStream);
-    client.set_reconnect(Box::new(|| {
-        panic!("a swapped stream must never reconnect to the old server")
-    }));
-    // NOTE: a stream swapped in leads elsewhere; the old way back is dropped.
-    client.set_stream(ClosedStream);
+fn a_write_lost_on_a_reused_connection_is_sent_once() {
+    let mut client = kept_alive([Read::Bytes(Vec::new())]);
 
-    assert!(client.delete_item("personal", "task-1.ics", None).is_err());
+    client
+        .item_create("personal", "task-0.ics", Vec::new())
+        .expect("create item");
 
-    let mut client = client_over(ResetStream);
-    assert!(client.delete_item("personal", "task-1.ics", None).is_err());
+    let patch = CaldavCalendarPatch {
+        id: "work".into(),
+        display_name: Some(Some("Work".into())),
+        ..Default::default()
+    };
+    let err = client.calendar_update(&patch).unwrap_err();
+    assert!(err.http_send_error().is_some(), "{err:?}");
+    assert_eq!(client.wire.connects, 1);
+
+    let written = client.wire.written_lowercase();
+    let proppatch = "proppatch /dav/calendars/work/ http/1.1\r\n";
+    assert_eq!(written.matches(proppatch).count(), 1, "{written}");
 }
 
+/// A create lost on a reused connection after it landed is resent by the
+/// layer, and the server, holding the item already, refuses the
+/// `If-None-Match: *` of the second: a plain 412, no network failure nor
+/// duplicate UID, the caller reading the item again before concluding.
+/// Whether io-http should resend writes is an open owner question (change
+/// coroutine-v2, tasks.md).
+#[test]
+fn a_create_resent_after_it_landed_reads_412() {
+    let precondition = Read::Bytes(http_response("412 Precondition Failed", &[], ""));
+    let mut client = kept_alive([Read::Bytes(Vec::new()), precondition]);
+
+    client
+        .item_create("personal", "task-0.ics", Vec::new())
+        .expect("create item");
+    let err = client
+        .item_create("personal", "task-1.ics", b"BEGIN:VCALENDAR".to_vec())
+        .unwrap_err();
+
+    let written = client.wire.written_lowercase();
+    let put = "put /dav/calendars/personal/task-1.ics http/1.1\r\n";
+    assert_eq!(written.matches(put).count(), 2, "{written}");
+    assert!(written.contains("if-none-match: *"), "{written}");
+    assert!(err.http_send_error().is_none(), "{err:?}");
+    assert!(!err.is_duplicate_uid());
+    assert!(
+        matches!(
+            err,
+            WebdavClientError::Send(WebdavSendError::HttpStatus { status: 412, .. })
+        ),
+        "{err:?}"
+    );
+}
+
+/// The same for a `DELETE`, the server answering the second with a 404.
+#[test]
+fn a_delete_resent_after_it_landed_reads_404() {
+    let missing = Read::Bytes(http_response("404 Not Found", &[], ""));
+    let mut client = kept_alive([Read::Bytes(Vec::new()), missing]);
+
+    let err = delete_after_create(&mut client).unwrap_err();
+
+    let written = client.wire.written_lowercase();
+    let delete = "delete /dav/calendars/personal/task-1.ics http/1.1\r\n";
+    assert_eq!(written.matches(delete).count(), 2, "{written}");
+    assert!(err.http_send_error().is_none(), "{err:?}");
+    assert!(
+        matches!(
+            err,
+            WebdavClientError::Send(WebdavSendError::HttpStatus { status: 404, .. })
+        ),
+        "{err:?}"
+    );
+}
+
+/// A discovery `PROPFIND` lost on a reused connection is sent again too, a
+/// safe method io-http's layer resends.
 #[test]
 fn a_discovery_request_is_resent_too() {
-    let mut client = WebdavClientStd::new(ClosedStream, WebdavAuth::None, base());
-    client.set_reconnect(Box::new(|| {
-        Ok(Box::new(ScriptedStream::new([multistatus_response(
-            PRINCIPAL_XML,
-        )])))
-    }));
+    let principal = Read::Bytes(multistatus_response(PRINCIPAL_XML));
+    let mut client = kept_alive([Read::Bytes(Vec::new()), principal]);
+    client.context.base_url = base();
 
+    client
+        .item_create("personal", "task-0.ics", Vec::new())
+        .expect("create item");
     let url = client.current_user_principal().expect("principal");
     assert_eq!(url.path(), "/principals/alice/");
 }
 
+/// A coroutine the caller runs through the client goes through the same
+/// layer, a `REPORT` and a `PROPFIND` lost on a reused connection sent again.
 #[test]
 fn a_coroutine_the_caller_runs_is_resent_too() {
-    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let reconnects = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let lost = || Read::Bytes(Vec::new());
+    let answer = || Read::Bytes(multistatus_response(PRINCIPAL_XML));
+    let mut client = kept_alive([lost(), answer(), lost(), answer()]);
 
-    let mut client = client_over(ClosedStream);
-    let (sink, count) = (written.clone(), reconnects.clone());
-    client.set_reconnect(Box::new(move || {
-        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(Box::new(RecordingStream {
-            written: sink.clone(),
-            script: ScriptedStream::new([multistatus_response(PRINCIPAL_XML)]),
-        }))
-    }));
+    client
+        .item_create("personal", "task-0.ics", Vec::new())
+        .expect("create item");
 
-    let report = WebdavReport::<WebdavMultistatus>::new(
-        &client.base_url,
-        client.auth(),
-        &client.user_agent,
+    let base = client.context.base_url.clone();
+    let report = webdav_report::<WebdavMultistatus, _>(
+        IO,
+        &base,
+        None,
+        "io-webdav/test",
         "/dav/calendars/personal/",
         1,
         b"<C:calendar-query/>".to_vec(),
@@ -1220,10 +1535,11 @@ fn a_coroutine_the_caller_runs_is_resent_too() {
     let multistatus = client.run(report).expect("report on a fresh connection");
     assert_eq!(multistatus.responses.len(), 1);
 
-    let propfind = WebdavPropfind::<WebdavMultistatus>::new(
-        &client.base_url,
-        client.auth(),
-        &client.user_agent,
+    let propfind = webdav_propfind::<WebdavMultistatus, _>(
+        IO,
+        &base,
+        None,
+        "io-webdav/test",
         "/dav/calendars/",
         0,
         &[RESOURCETYPE],
@@ -1232,37 +1548,52 @@ fn a_coroutine_the_caller_runs_is_resent_too() {
         .run(propfind)
         .expect("propfind on a fresh connection");
 
-    assert_eq!(reconnects.load(std::sync::atomic::Ordering::SeqCst), 2);
-    let written = String::from_utf8(written.lock().unwrap().clone()).unwrap();
-    assert!(written.starts_with("REPORT /dav/calendars/personal/ HTTP/1.1\r\n"));
+    let written = client.wire.written_lowercase();
     assert_eq!(
         written
-            .matches("PROPFIND /dav/calendars/ HTTP/1.1\r\n")
+            .matches("report /dav/calendars/personal/ http/1.1\r\n")
+            .count(),
+        2
+    );
+    assert_eq!(
+        written
+            .matches("propfind /dav/calendars/ http/1.1\r\n")
             .count(),
         2
     );
 }
 
+/// A coroutine the caller builds runs through the client as its methods do.
+#[test]
+fn a_coroutine_the_caller_runs_goes_through_the_client() {
+    let mut client = recording_client(vec![multistatus_response(PRINCIPAL_XML)]);
+
+    let base = client.context.base_url.clone();
+    let report = webdav_report::<WebdavMultistatus, _>(
+        IO,
+        &base,
+        None,
+        "io-webdav/test",
+        "/dav/calendars/personal/",
+        1,
+        b"<C:calendar-query/>".to_vec(),
+    );
+    let multistatus = client.run(report).expect("report");
+    assert_eq!(multistatus.responses.len(), 1);
+
+    let written = client.wire.written_lowercase();
+    assert!(written.starts_with("report /dav/calendars/personal/ http/1.1\r\n"));
+}
+
 #[test]
 fn collection_requests_keep_the_trailing_slash() {
-    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let empty = || multistatus_response("<d:multistatus xmlns:d=\"DAV:\"/>");
-    let mut client = WebdavClientStd::from_parts(
-        RecordingStream {
-            written: written.clone(),
-            script: ScriptedStream::new([empty(), empty()]),
-        },
-        WebdavAuth::None,
-        base(),
-        None,
-        Some(Url::parse("https://dav.example.org/dav/calendars/").unwrap()),
-        Some(Url::parse("https://dav.example.org/dav/books/").unwrap()),
-    );
+    let mut client = recording_client(vec![empty(), empty()]);
 
-    client.enum_items("personal", "").expect("enum items");
-    client.enum_cards("contacts").expect("enum cards");
+    client.item_enum("personal", "").expect("enum items");
+    client.card_enum("contacts").expect("enum cards");
 
-    let written = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+    let written = String::from_utf8(client.wire.written.clone()).unwrap();
     assert!(
         written.starts_with("REPORT /dav/calendars/personal/ HTTP/1.1\r\n"),
         "{written}",
@@ -1272,14 +1603,10 @@ fn collection_requests_keep_the_trailing_slash() {
 
 #[test]
 fn move_item_addresses_both_calendars() {
-    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let mut client = client_over(RecordingStream {
-        written: written.clone(),
-        script: ScriptedStream::new([http_response("201 Created", &[], "")]),
-    });
+    let mut client = recording_client(vec![http_response("201 Created", &[], "")]);
 
     let moved = client
-        .move_item(
+        .item_move(
             "personal",
             "task-1.ics",
             "/caldav/v2/team%40g/events",
@@ -1288,7 +1615,7 @@ fn move_item_addresses_both_calendars() {
         .expect("move item");
     assert_eq!(moved.id, "task-1.ics");
 
-    let written = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+    let written = String::from_utf8(client.wire.written.clone()).unwrap();
     assert!(written.starts_with("MOVE /dav/calendars/personal/task-1.ics HTTP/1.1\r\n"));
     assert!(written.to_lowercase().contains(
         "\r\ndestination: https://dav.example.org/caldav/v2/team%40g/events/task-1.ics\r\n"
@@ -1313,41 +1640,9 @@ const CLIMBING_RESOURCE_IDS: &[&str] = &[
     "x\\..\\..",
 ];
 
-/// Client over a stream recording what is written to `written` and answering
-/// with `responses`, both home sets cached.
-fn recording_client(
-    written: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    responses: Vec<Vec<u8>>,
-) -> WebdavClientStd {
-    WebdavClientStd::from_parts(
-        RecordingStream {
-            written: written.clone(),
-            script: ScriptedStream::new(responses),
-        },
-        WebdavAuth::None,
-        base(),
-        None,
-        Some(Url::parse("https://dav.example.org/dav/calendars/").unwrap()),
-        Some(Url::parse("https://dav.example.org/dav/books/").unwrap()),
-    )
-}
-
-/// Asserts `err` is the refusal of `id`: an invalid-input I/O error carrying
-/// the id.
-fn assert_refused(err: WebdavClientStdError, id: &str) {
-    let WebdavClientStdError::Io(err) = err else {
-        panic!("expected the refusal of {id:?}, got {err:?}");
-    };
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{id:?}");
-
-    let refused = err.get_ref().and_then(|err| err.downcast_ref());
-    assert_eq!(refused, Some(&WebdavIdError(id.to_string())));
-}
-
 #[test]
 fn a_collection_id_climbing_out_of_the_home_set_sends_nothing() {
-    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let mut client = recording_client(&written, Vec::new());
+    let mut client = recording_client(Vec::new());
     let opts = CarddavCardListOptions::default();
 
     for &id in CLIMBING_COLLECTION_IDS {
@@ -1369,25 +1664,25 @@ fn a_collection_id_climbing_out_of_the_home_set_sends_nothing() {
         };
 
         let refusals = [
-            client.create_calendar(&calendar).unwrap_err(),
-            client.update_calendar(&calendar_patch).unwrap_err(),
-            client.delete_calendar(id).unwrap_err(),
-            client.list_items(id, "").unwrap_err(),
-            client.enum_items(id, "").unwrap_err(),
-            client.sync_items(id, None, Default::default()).unwrap_err(),
-            client.multiget_items(id, &["e.ics"]).unwrap_err(),
-            client.read_item(id, "e.ics").unwrap_err(),
-            client.delete_item(id, "e.ics", None).unwrap_err(),
-            client.move_item("personal", "e.ics", id, None).unwrap_err(),
-            client.create_addressbook(&addressbook).unwrap_err(),
-            client.update_addressbook(&patch).unwrap_err(),
-            client.delete_addressbook(id).unwrap_err(),
-            client.list_cards(id, &opts).unwrap_err(),
-            client.enum_cards(id).unwrap_err(),
-            client.sync_cards(id, None, Default::default()).unwrap_err(),
-            client.multiget_cards(id, &["c.vcf"]).unwrap_err(),
-            client.read_card(id, "c.vcf").unwrap_err(),
-            client.delete_card(id, "c.vcf", None).unwrap_err(),
+            client.calendar_create(&calendar).unwrap_err(),
+            client.calendar_update(&calendar_patch).unwrap_err(),
+            client.calendar_delete(id).unwrap_err(),
+            client.item_list(id, "").unwrap_err(),
+            client.item_enum(id, "").unwrap_err(),
+            client.item_sync(id, None, Default::default()).unwrap_err(),
+            client.item_multiget(id, &["e.ics"]).unwrap_err(),
+            client.item_read(id, "e.ics").unwrap_err(),
+            client.item_delete(id, "e.ics", None).unwrap_err(),
+            client.item_move("personal", "e.ics", id, None).unwrap_err(),
+            client.addressbook_create(&addressbook).unwrap_err(),
+            client.addressbook_update(&patch).unwrap_err(),
+            client.addressbook_delete(id).unwrap_err(),
+            client.card_list(id, &opts).unwrap_err(),
+            client.card_enum(id).unwrap_err(),
+            client.card_sync(id, None, Default::default()).unwrap_err(),
+            client.card_multiget(id, &["c.vcf"]).unwrap_err(),
+            client.card_read(id, "c.vcf").unwrap_err(),
+            client.card_delete(id, "c.vcf", None).unwrap_err(),
         ];
 
         for err in refusals {
@@ -1395,33 +1690,32 @@ fn a_collection_id_climbing_out_of_the_home_set_sends_nothing() {
         }
     }
 
-    assert!(written.lock().unwrap().is_empty());
+    assert!(client.wire.written.is_empty());
 }
 
 #[test]
 fn a_resource_id_climbing_out_of_its_collection_sends_nothing() {
-    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let mut client = recording_client(&written, Vec::new());
+    let mut client = recording_client(Vec::new());
 
     for &id in CLIMBING_RESOURCE_IDS {
         let refusals = [
-            client.read_item("personal", id).unwrap_err(),
-            client.create_item("personal", id, Vec::new()).unwrap_err(),
+            client.item_read("personal", id).unwrap_err(),
+            client.item_create("personal", id, Vec::new()).unwrap_err(),
             client
-                .update_item("personal", id, Vec::new(), None)
+                .item_update("personal", id, Vec::new(), None)
                 .unwrap_err(),
-            client.move_item("personal", id, "work", None).unwrap_err(),
-            client.delete_item("personal", id, None).unwrap_err(),
+            client.item_move("personal", id, "work", None).unwrap_err(),
+            client.item_delete("personal", id, None).unwrap_err(),
             client
-                .multiget_items("personal", &["e.ics", id])
+                .item_multiget("personal", &["e.ics", id])
                 .unwrap_err(),
-            client.read_card("contacts", id).unwrap_err(),
-            client.create_card("contacts", id, Vec::new()).unwrap_err(),
+            client.card_read("contacts", id).unwrap_err(),
+            client.card_create("contacts", id, Vec::new()).unwrap_err(),
             client
-                .update_card("contacts", id, Vec::new(), None)
+                .card_update("contacts", id, Vec::new(), None)
                 .unwrap_err(),
-            client.delete_card("contacts", id, None).unwrap_err(),
-            client.multiget_cards("contacts", &[id]).unwrap_err(),
+            client.card_delete("contacts", id, None).unwrap_err(),
+            client.card_multiget("contacts", &[id]).unwrap_err(),
         ];
 
         for err in refusals {
@@ -1429,30 +1723,26 @@ fn a_resource_id_climbing_out_of_its_collection_sends_nothing() {
         }
     }
 
-    assert!(written.lock().unwrap().is_empty());
+    assert!(client.wire.written.is_empty());
 }
 
 #[test]
 fn a_clean_id_addresses_the_path_it_did_before() {
-    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let empty = || multistatus_response("<d:multistatus xmlns:d=\"DAV:\"/>");
     let deleted = || http_response("204 No Content", &[], "");
-    let mut client = recording_client(
-        &written,
-        vec![
-            deleted(),
-            deleted(),
-            deleted(),
-            multistatus_response(PROPPATCH_OK_XML),
-            empty(),
-            deleted(),
-        ],
-    );
+    let mut client = recording_client(vec![
+        deleted(),
+        deleted(),
+        deleted(),
+        multistatus_response(PROPPATCH_OK_XML),
+        empty(),
+        deleted(),
+    ]);
 
-    client.delete_addressbook("contacts").expect("relative id");
-    client.delete_addressbook("team/").expect("trailing slash");
+    client.addressbook_delete("contacts").expect("relative id");
+    client.addressbook_delete("team/").expect("trailing slash");
     client
-        .delete_calendar("/caldav/v2/team%40g/events")
+        .calendar_delete("/caldav/v2/team%40g/events")
         .expect("absolute id");
 
     let patch = CaldavCalendarPatch {
@@ -1460,14 +1750,14 @@ fn a_clean_id_addresses_the_path_it_did_before() {
         display_name: Some(Some("Team".into())),
         ..Default::default()
     };
-    client.update_calendar(&patch).expect("absolute update");
-    client.list_items("personal", "").expect("relative listing");
+    client.calendar_update(&patch).expect("absolute update");
+    client.item_list("personal", "").expect("relative listing");
     client
-        .delete_item("personal", "/a...b.ics", None)
+        .item_delete("personal", "/a...b.ics", None)
         .expect("leading slash");
 
     // NOTE: a body runs into the next request line, so lines are searched.
-    let written = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+    let written = String::from_utf8(client.wire.written.clone()).unwrap();
     let mut rest = written.as_str();
     for line in [
         "DELETE /dav/books/contacts/",
@@ -1486,46 +1776,42 @@ fn a_clean_id_addresses_the_path_it_did_before() {
 
 #[test]
 fn an_id_holding_reserved_bytes_is_sent_percent_encoded() {
-    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let empty = || multistatus_response("<d:multistatus xmlns:d=\"DAV:\"/>");
     let deleted = || http_response("204 No Content", &[], "");
-    let mut client = recording_client(
-        &written,
-        vec![
-            http_response("201 Created", &[], ""),
-            deleted(),
-            deleted(),
-            deleted(),
-            deleted(),
-            deleted(),
-            empty(),
-        ],
-    );
+    let mut client = recording_client(vec![
+        http_response("201 Created", &[], ""),
+        deleted(),
+        deleted(),
+        deleted(),
+        deleted(),
+        deleted(),
+        empty(),
+    ]);
 
     let addressbook = CarddavAddressbook {
         id: "My Book".into(),
         ..Default::default()
     };
-    client.create_addressbook(&addressbook).expect("space");
-    client.delete_addressbook("a\\b").expect("backslash");
-    client.delete_calendar("50%off").expect("bare percent");
+    client.addressbook_create(&addressbook).expect("space");
+    client.addressbook_delete("a\\b").expect("backslash");
+    client.calendar_delete("50%off").expect("bare percent");
     client
-        .delete_item("personal", "a|b^[c].ics", None)
+        .item_delete("personal", "a|b^[c].ics", None)
         .expect("brackets");
     // NOTE: a listed id is already encoded, and pchar stays raw.
     let listed = "Caf%C3%A9%20(1)+x@y;z=1.vcf";
     client
-        .delete_card("contacts", listed, None)
+        .card_delete("contacts", listed, None)
         .expect("listed");
     client
-        .delete_item("personal", &encode_id("50% off/été?.ics"), None)
+        .item_delete("personal", &encode_id("50% off/été?.ics"), None)
         .expect("minted");
     client
-        .multiget_cards("contacts", &["My Card.vcf"])
+        .card_multiget("contacts", &["My Card.vcf"])
         .expect("multiget");
 
     // NOTE: a body runs into the next request line, so lines are searched.
-    let written = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+    let written = String::from_utf8(client.wire.written.clone()).unwrap();
     let mut rest = written.as_str();
     for line in [
         "MKCOL /dav/books/My%20Book/ HTTP/1.1\r\n",
@@ -1575,27 +1861,23 @@ fn an_id_round_trips_through_create_list_and_address() {
       </d:response>
     </d:multistatus>"#;
 
-    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let mut client = recording_client(
-        &written,
-        vec![
-            http_response("201 Created", &[], ""),
-            multistatus_response(books),
-            http_response("201 Created", &[], ""),
-            multistatus_response(cards),
-            http_response("204 No Content", &[], ""),
-            http_response("204 No Content", &[], ""),
-        ],
-    );
+    let mut client = recording_client(vec![
+        http_response("201 Created", &[], ""),
+        multistatus_response(books),
+        http_response("201 Created", &[], ""),
+        multistatus_response(cards),
+        http_response("204 No Content", &[], ""),
+        http_response("204 No Content", &[], ""),
+    ]);
 
     let addressbook = CarddavAddressbook {
         id: "My Book".into(),
         ..Default::default()
     };
-    client.create_addressbook(&addressbook).expect("create");
+    client.addressbook_create(&addressbook).expect("create");
 
     let ids: Vec<String> = client
-        .list_addressbooks()
+        .addressbook_list()
         .expect("list")
         .into_iter()
         .map(|book| book.id)
@@ -1604,22 +1886,22 @@ fn an_id_round_trips_through_create_list_and_address() {
     assert_eq!(ids, ["My Book", "a%2Fb"]);
 
     let created = client
-        .create_card("My Book", "Café 1.vcf", b"BEGIN:VCARD".to_vec())
+        .card_create("My Book", "Café 1.vcf", b"BEGIN:VCARD".to_vec())
         .expect("create card");
     assert_eq!(created.id, "Café 1.vcf");
 
     let listed = client
-        .list_cards("My Book", &CarddavCardListOptions::default())
+        .card_list("My Book", &CarddavCardListOptions::default())
         .expect("list cards");
     let card = listed.cards.first().unwrap();
     assert_eq!(card.id, "Café 1.vcf");
 
     client
-        .delete_card("My Book", &card.id, None)
+        .card_delete("My Book", &card.id, None)
         .expect("delete card");
-    client.delete_addressbook(&ids[0]).expect("delete");
+    client.addressbook_delete(&ids[0]).expect("delete");
 
-    let written = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+    let written = String::from_utf8(client.wire.written.clone()).unwrap();
     let mut rest = written.as_str();
     for line in [
         "MKCOL /dav/books/My%20Book/ HTTP/1.1\r\n",
@@ -1634,4 +1916,160 @@ fn an_id_round_trips_through_create_list_and_address() {
             .unwrap_or_else(|| panic!("{line:?} not sent in order: {written}"));
         rest = &rest[at + line.len()..];
     }
+}
+
+/// Asserts `err` is the refusal of `id`.
+fn assert_refused(err: WebdavClientError, id: &str) {
+    let WebdavClientError::InvalidId(refused) = err else {
+        panic!("expected the refusal of {id:?}, got {err:?}");
+    };
+    assert_eq!(refused, WebdavIdError(id.to_string()));
+}
+
+/// An async client whose transport is never reached.
+struct Detached {
+    context: WebdavContext,
+}
+
+impl WebdavClientAsync for Detached {
+    async fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, WebdavClientError>
+    where
+        F: Future<Output = Result<T, E>> + Send,
+        T: Send,
+        E: Send,
+        WebdavClientError: From<E>,
+    {
+        drop(coroutine);
+        Err(WebdavClientError::MissingPrincipal)
+    }
+
+    fn context(&self) -> &WebdavContext {
+        &self.context
+    }
+
+    fn context_mut(&mut self) -> &mut WebdavContext {
+        &mut self.context
+    }
+}
+
+fn assert_send<T: Send>(_: T) {}
+
+/// The futures of the async twin move onto a spawned task.
+#[test]
+fn async_methods_are_send() {
+    let mut client = Detached {
+        context: WebdavContext::new(base(), Some(SecretString::from("Bearer t"))),
+    };
+    let opts = CarddavCardListOptions::default();
+
+    assert_send(client.current_user_principal());
+    assert_send(client.calendar_home_set());
+    assert_send(client.calendar_list());
+    assert_send(client.item_create("personal", "e.ics", Vec::new()));
+    assert_send(client.item_multiget("personal", &["e.ics"]));
+    assert_send(client.card_list("contacts", &opts));
+    assert_send(client.card_sync("contacts", None, Default::default()));
+}
+
+/// The async twin checks what its blocking twin checks, before running
+/// anything.
+#[test]
+fn async_methods_refuse_what_the_blocking_ones_refuse() {
+    let mut client = Detached {
+        context: WebdavContext::new(base(), None),
+    };
+    client.context.calendar_home_set = Some(base().join("/dav/calendars/").unwrap());
+
+    let err = block_on(client.item_delete("personal", "..", None)).unwrap_err();
+    assert_refused(err, "..");
+
+    let err = block_on(client.addressbook_list()).unwrap_err();
+    assert!(matches!(err, WebdavClientError::MissingAddressbookHomeSet));
+}
+
+/// Polls `future` to completion on this thread; the futures of [`Detached`]
+/// never wait.
+fn block_on<F: Future>(future: F) -> F::Output {
+    use std::{
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    let mut future = pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+    }
+}
+
+/// An async client answering its requests through io-http's layer over a
+/// scripted network host.
+struct AsyncScripted {
+    wire: Wire,
+    context: WebdavContext,
+}
+
+impl WebdavClientAsync for AsyncScripted {
+    async fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, WebdavClientError>
+    where
+        F: Future<Output = Result<T, E>> + Send,
+        T: Send,
+        E: Send,
+        WebdavClientError: From<E>,
+    {
+        Ok(self.wire.run(coroutine)?)
+    }
+
+    fn context(&self) -> &WebdavContext {
+        &self.context
+    }
+
+    fn context_mut(&mut self) -> &mut WebdavContext {
+        &mut self.context
+    }
+}
+
+/// The async twin discovers as its blocking twin does, step by step, then
+/// answers from its cache.
+#[test]
+fn async_discovery_runs_then_caches() {
+    let mut client = AsyncScripted {
+        wire: Wire::new([
+            multistatus_response(PRINCIPAL_XML),
+            multistatus_response(CALENDAR_HOME_XML),
+            multistatus_response(ADDRESSBOOK_HOME_XML),
+        ]),
+        context: WebdavContext::new(base(), None),
+    };
+
+    let home = block_on(client.calendar_home_set()).expect("calendar home set");
+    assert_eq!(home.as_str(), "https://dav.example.org/dav/calendars/");
+
+    let home = block_on(client.addressbook_home_set()).expect("addressbook home set");
+    assert_eq!(home.as_str(), "https://dav.example.org/dav/books/");
+
+    let principal = block_on(client.current_user_principal()).expect("cached principal");
+    assert_eq!(principal.path(), "/principals/alice/");
+    assert_eq!(
+        block_on(client.calendar_home_set()).unwrap(),
+        home_calendars()
+    );
+    assert!(client.wire.reads.is_empty());
+
+    let mut client = AsyncScripted {
+        wire: Wire::new([multistatus_response("<d:multistatus xmlns:d=\"DAV:\"/>")]),
+        context: WebdavContext::new(base(), None),
+    };
+    let err = block_on(client.calendar_home_set()).unwrap_err();
+    assert!(
+        matches!(err, WebdavClientError::MissingPrincipal),
+        "{err:?}"
+    );
+}
+
+fn home_calendars() -> Url {
+    Url::parse("https://dav.example.org/dav/calendars/").unwrap()
 }

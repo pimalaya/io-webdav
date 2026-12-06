@@ -41,7 +41,7 @@ use crate::{
 };
 
 /// Card reference (id plus ETag, no body) returned by
-/// [`CarddavCardEnum`](crate::rfc6352::card::enumerate::CarddavCardEnum).
+/// [`carddav_card_enum`](crate::rfc6352::card::enumerate::carddav_card_enum).
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CarddavCardRef {
     /// Resource id: the last path segment of the card href, read as
@@ -56,7 +56,7 @@ pub struct CarddavCardRef {
 }
 
 /// Raw card entry returned by
-/// [`CarddavCardList`](crate::rfc6352::card::list::CarddavCardList).
+/// [`carddav_card_list`](crate::rfc6352::card::list::carddav_card_list).
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CarddavCardEntry {
     /// Resource id: the last path segment of the card's href (see

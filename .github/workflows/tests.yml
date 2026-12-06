@@ -45,7 +45,7 @@ jobs:
           name: soywod
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
           extraPullNames: nix-community
-      - run: nix develop -c cargo test --features rustls-ring --test fastmail -- --ignored
+      - run: nix develop -c cargo test --test fastmail -- --ignored
         env:
           RUST_LOG: trace
           FASTMAIL_EMAIL: ${{ secrets.FASTMAIL_EMAIL }}
@@ -64,7 +64,7 @@ jobs:
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
           extraPullNames: nix-community
       - run: ./tests/radicale.sh
-      - run: nix develop -c cargo test --features rustls-ring --test radicale -- --ignored
+      - run: nix develop -c cargo test --test radicale -- --ignored
         env:
           RUST_LOG: trace
 
@@ -81,7 +81,7 @@ jobs:
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
           extraPullNames: nix-community
       - run: ./tests/stalwart.sh
-      - run: nix develop -c cargo test --features rustls-ring --test stalwart -- --ignored
+      - run: nix develop -c cargo test --test stalwart -- --ignored
         env:
           RUST_LOG: trace
 
@@ -98,7 +98,7 @@ jobs:
           name: soywod
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
           extraPullNames: nix-community
-      - run: nix develop -c cargo test --features rustls-ring --test google -- --ignored
+      - run: nix develop -c cargo test --test google -- --ignored
         env:
           RUST_LOG: trace
           GOOGLE_SERVICE_ACCOUNT_KEY: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_KEY }}

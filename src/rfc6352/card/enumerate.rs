@@ -5,74 +5,60 @@
 //!
 //! Enumerates the full card spine (id plus ETag) without downloading any
 //! vCard body; bodies are then batch-fetched with
-//! [`CarddavCardMultiget`](crate::rfc6352::card::multiget::CarddavCardMultiget).
+//! [`carddav_card_multiget`].
 //!
 //! A 507 row flags the listing truncated, so a partial spine is never taken
 //! for the whole addressbook.
 //!
+//! [`carddav_card_multiget`]: crate::rfc6352::card::multiget::carddav_card_multiget
+//!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "std")]
+//! # fn main() {
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4918::WebdavAuth,
-//!     rfc6352::card::enumerate::CarddavCardEnum,
+//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     rfc6352::card::enumerate::carddav_card_enum,
 //! };
 //! use url::Url;
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
 //! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let mut coroutine =
-//!     CarddavCardEnum::new(&base_url, &auth, "io-webdav", "/dav/addressbooks/contacts/");
-//! let mut arg = None;
+//! let opts = Default::default();
+//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
 //!
-//! let refs = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(refs)) => break refs,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
-//!
-//! println!("{} cards", refs.refs.len());
+//! let addressbook = "/dav/addressbooks/alice/family/";
+//! let coroutine = carddav_card_enum(
+//!     IO, &base_url, None, "io-webdav", addressbook,
+//! );
+//! let refs = client.run(coroutine).unwrap();
+//! println!("{} cards, truncated: {}", refs.refs.len(), refs.truncated);
+//! # }
+//! # #[cfg(not(feature = "std"))]
+//! # fn main() {}
 //! ```
 
 use alloc::collections::BTreeSet;
 
-use log::trace;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
+use secrecy::SecretString;
 use url::Url;
 
 use crate::{
-    coroutine::*,
     rfc4918::{
-        GETETAG, WebdavAuth, WebdavEtagProps, WebdavProperty,
-        report::WebdavReport,
+        GETETAG, WebdavEtagProps, WebdavProperty,
+        report::webdav_report,
         send::WebdavSendError,
         typed::{WebdavMultistatusOf, WebdavResponseOf},
         unquoted_etag,
     },
     rfc6352::{addressbook::addressbook_query_body, card::CarddavCardRef, filter::CarddavFilter},
-    webdav_try,
 };
 
 const ENUM_PROPS: &[WebdavProperty] = &[GETETAG];
 
-/// Successful terminal output of [`CarddavCardEnum`].
+/// Successful terminal output of [`carddav_card_enum`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CarddavCardEnumOk {
     /// The enumerated card references (id plus ETag, no body).
@@ -87,59 +73,47 @@ pub struct CarddavCardEnumOk {
     pub truncated: bool,
 }
 
-/// Coroutine that enumerates card references (id plus ETag, no body) inside an
-/// addressbook via REPORT `addressbook-query`.
-#[derive(Debug)]
-pub struct CarddavCardEnum {
-    state: State,
+/// Enumerates the card references (id plus ETag, no body) inside the
+/// addressbook `addressbook_path` with a REPORT `addressbook-query`.
+pub async fn carddav_card_enum<V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    addressbook_path: &str,
+) -> Result<CarddavCardEnumOk, WebdavSendError> {
+    let body = addressbook_query_body(ENUM_PROPS, &CarddavFilter::default(), None);
+    let multistatus: WebdavMultistatusOf<WebdavEtagProps> = webdav_report(
+        io,
+        base_url,
+        http_auth,
+        user_agent,
+        addressbook_path,
+        1,
+        body,
+    )
+    .await?;
+
+    let truncated = multistatus
+        .responses
+        .iter()
+        .any(|entry| entry.status == Some(507));
+
+    let refs = multistatus
+        .responses
+        .into_iter()
+        .filter_map(from_response)
+        .collect();
+
+    Ok(CarddavCardEnumOk { refs, truncated })
 }
 
-impl CarddavCardEnum {
-    /// Builds a new `enum-cards` coroutine.
-    pub fn new(
-        base_url: &Url,
-        auth: &WebdavAuth,
-        user_agent: &str,
-        addressbook_path: &str,
-    ) -> Self {
-        let body = addressbook_query_body(ENUM_PROPS, &CarddavFilter::default(), None);
-        let report = WebdavReport::new(base_url, auth, user_agent, addressbook_path, 1, body);
-        Self {
-            state: State::WebdavReport(report),
-        }
-    }
-}
-
-impl WebdavCoroutine for CarddavCardEnum {
-    type Yield = WebdavYield;
-    type Return = Result<CarddavCardEnumOk, WebdavSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::WebdavReport(report) => {
-                let multistatus = webdav_try!(report, arg);
-
-                let truncated = multistatus
-                    .responses
-                    .iter()
-                    .any(|entry| entry.status == Some(507));
-                let refs = multistatus
-                    .responses
-                    .into_iter()
-                    .filter_map(from_response)
-                    .collect();
-
-                WebdavCoroutineState::Complete(Ok(CarddavCardEnumOk { refs, truncated }))
-            }
-        }
-    }
-}
-
+/// The card a response names, `None` for a response naming no card.
+///
+/// A card href never ends in a slash, but some servers (iCloud) echo the
+/// addressbook itself, which would otherwise enter the spine as a bogus card
+/// named after the collection.
 fn from_response(response: WebdavResponseOf<WebdavEtagProps>) -> Option<CarddavCardRef> {
-    // NOTE: a card href never ends in a slash, but some servers (iCloud) echo
-    // the addressbook itself, which would otherwise enter the spine as a bogus
-    // card named after the collection.
     if response.href.ends_with('/') {
         return None;
     }
@@ -154,9 +128,4 @@ fn from_response(response: WebdavResponseOf<WebdavEtagProps>) -> Option<CarddavC
         href: response.href,
         etag: unquoted_etag(response.props.getetag),
     })
-}
-
-#[derive(Debug)]
-enum State {
-    WebdavReport(WebdavReport<WebdavMultistatusOf<WebdavEtagProps>>),
 }

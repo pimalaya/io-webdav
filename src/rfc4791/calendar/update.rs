@@ -5,108 +5,60 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "std")]
+//! # fn main() {
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4791::calendar::{CaldavCalendarPatch, update::CaldavCalendarUpdate},
-//!     rfc4918::WebdavAuth,
+//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     rfc4791::calendar::{
+//!         CaldavCalendarPatch, update::caldav_calendar_update,
+//!     },
 //! };
 //! use url::Url;
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
 //! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
+//! let opts = Default::default();
+//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
 //!
-//! // Sets the calendar's color and clears its description, leaving its
-//! // display name untouched.
 //! let patch = CaldavCalendarPatch {
-//!     id: "personal".into(),
-//!     color: Some(Some("#ff0000".into())),
-//!     description: Some(None),
+//!     id: "work".into(),
+//!     display_name: Some(Some("Work".into())),
 //!     ..Default::default()
 //! };
-//! let mut coroutine =
-//!     CaldavCalendarUpdate::new(&base_url, &auth, "io-webdav", "/dav/calendars/", &patch);
-//! let mut arg = None;
 //!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(out)) => {
-//!             // Each refused property is listed under `failures`, and
-//!             // `requested` is what the request asked to change.
-//!             println!("{:?}", out.multistatus.responses);
-//!             break;
-//!         }
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! }
+//! let home = "/dav/calendars/alice/";
+//! let update = caldav_calendar_update(
+//!     IO, &base_url, None, "io-webdav", home, &patch,
+//! );
+//! println!("{:?}", client.run(update).unwrap().multistatus);
+//! # }
+//! # #[cfg(not(feature = "std"))]
+//! # fn main() {}
 //! ```
 
-use log::trace;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
+use secrecy::SecretString;
 use url::Url;
 
 use crate::{
-    coroutine::*,
     rfc4791::calendar::{CaldavCalendarPatch, join_path, property_updates},
     rfc4918::{
-        WebdavAuth,
-        proppatch::{WebdavProppatch, WebdavProppatchOk},
+        proppatch::{WebdavProppatchOk, webdav_proppatch},
         send::WebdavSendError,
     },
 };
 
-/// Coroutine that updates a calendar collection's properties.
-#[derive(Debug)]
-pub struct CaldavCalendarUpdate {
-    state: State,
-}
-
-impl CaldavCalendarUpdate {
-    /// Builds a new `update-calendar` coroutine, setting the properties
-    /// `patch` carries a value for and removing the ones it clears.
-    pub fn new(
-        base_url: &Url,
-        auth: &WebdavAuth,
-        user_agent: &str,
-        home_set_path: &str,
-        patch: &CaldavCalendarPatch,
-    ) -> Self {
-        let path = join_path(home_set_path, &patch.id);
-        let (set, remove) = property_updates(patch);
-        let proppatch = WebdavProppatch::new(base_url, auth, user_agent, &path, &set, &remove);
-        Self {
-            state: State::WebdavProppatch(proppatch),
-        }
-    }
-}
-
-impl WebdavCoroutine for CaldavCalendarUpdate {
-    type Yield = WebdavYield;
-    type Return = Result<WebdavProppatchOk, WebdavSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::WebdavProppatch(proppatch) => proppatch.resume(arg),
-        }
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    WebdavProppatch(WebdavProppatch),
+/// Updates the properties of the calendar `patch.id` under `home_set_path`:
+/// sets the ones `patch` carries a value for, removes the ones it clears.
+pub async fn caldav_calendar_update<V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    home_set_path: &str,
+    patch: &CaldavCalendarPatch,
+) -> Result<WebdavProppatchOk, WebdavSendError> {
+    let path = join_path(home_set_path, &patch.id);
+    let (set, remove) = property_updates(patch);
+    webdav_proppatch(io, base_url, http_auth, user_agent, &path, &set, &remove).await
 }

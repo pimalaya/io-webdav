@@ -11,70 +11,51 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "std")]
+//! # fn main() {
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4918::{
-//!         WebdavAuth,
-//!         put::{WebdavPut, WebdavPutArgs},
-//!     },
+//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     rfc4918::put::{WebdavPutArgs, webdav_put},
 //! };
 //! use url::Url;
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
 //! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let mut coroutine = WebdavPut::new(WebdavPutArgs {
+//! let opts = Default::default();
+//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
+//!
+//! let put = webdav_put(IO, WebdavPutArgs {
 //!     base_url: &base_url,
-//!     auth: &auth,
+//!     http_auth: None,
 //!     user_agent: "io-webdav",
 //!     path: "/dav/calendars/personal/event-1.ics",
 //!     content_type: "text/calendar; charset=utf-8",
-//!     body: b"BEGIN:VCALENDAR\r\n...\r\nEND:VCALENDAR\r\n".to_vec(),
+//!     body: b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".to_vec(),
 //!     if_match: None,
 //!     if_none_match: Some("*"),
 //! });
-//! let mut arg = None;
 //!
-//! let ok = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(ok)) => break ok,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
-//!
-//! println!("keep-alive: {}", ok.keep_alive);
+//! let ok = client.run(put).unwrap();
+//! println!("{:?}", ok.response.header("etag"));
+//! # }
+//! # #[cfg(not(feature = "std"))]
+//! # fn main() {}
 //! ```
 
 use alloc::vec::Vec;
 
-use log::{debug, trace};
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
+use log::debug;
+use secrecy::SecretString;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    rfc4918::{
-        WebdavAuth, has_element,
-        request::WebdavRequest,
-        send::{WebdavSendError, WebdavSendOk, WebdavSendRaw},
-    },
+use crate::rfc4918::{
+    has_element,
+    request::WebdavRequest,
+    send::{WebdavSendError, WebdavSendOk, webdav_send},
 };
 
-/// Build inputs for a [`WebdavPut`] coroutine.
+/// Build inputs for [`webdav_put`].
 ///
 /// Uses a struct rather than positional arguments so callers can build the
 /// request literal-style and skip the two optional precondition fields without
@@ -83,8 +64,9 @@ use crate::{
 pub struct WebdavPutArgs<'a> {
     /// Base URL the request path is resolved against.
     pub base_url: &'a Url,
-    /// Authentication scheme for the `Authorization` header.
-    pub auth: &'a WebdavAuth,
+    /// The `Authorization` header value, the whole of it (`Basic ...` or
+    /// `Bearer ...`), or `None` to send none.
+    pub http_auth: Option<&'a SecretString>,
     /// Value emitted as the `User-Agent` header.
     pub user_agent: &'a str,
     /// Resource path to PUT to, relative to `base_url`.
@@ -99,43 +81,23 @@ pub struct WebdavPutArgs<'a> {
     pub if_none_match: Option<&'a str>,
 }
 
-/// Coroutine that runs a `PUT`.
-#[derive(Debug)]
-pub struct WebdavPut {
-    state: State,
-}
+/// Runs a `PUT` built from `args`.
+pub async fn webdav_put<V: Yields<HttpSend>>(
+    io: Io<V>,
+    args: WebdavPutArgs<'_>,
+) -> Result<WebdavSendOk<Vec<u8>>, WebdavSendError> {
+    let mut builder = WebdavRequest::put(args.base_url, args.http_auth, args.user_agent, args.path)
+        .content_type(args.content_type);
 
-impl WebdavPut {
-    /// Builds a new `PUT` coroutine.
-    pub fn new(args: WebdavPutArgs<'_>) -> Self {
-        let mut builder = WebdavRequest::put(args.base_url, args.auth, args.user_agent, args.path)
-            .content_type(args.content_type);
-
-        if let Some(etag) = args.if_match {
-            builder = builder.if_match(etag);
-        }
-
-        if let Some(etag) = args.if_none_match {
-            builder = builder.if_none_match(etag);
-        }
-
-        let request = builder.body(args.body);
-        Self {
-            state: State::Send(WebdavSendRaw::new(request)),
-        }
+    if let Some(etag) = args.if_match {
+        builder = builder.if_match(etag);
     }
-}
 
-impl WebdavCoroutine for WebdavPut {
-    type Yield = WebdavYield;
-    type Return = Result<WebdavSendOk<Vec<u8>>, WebdavSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::Send(send) => send.resume(arg),
-        }
+    if let Some(etag) = args.if_none_match {
+        builder = builder.if_none_match(etag);
     }
+
+    webdav_send(io, builder.body(args.body)).await
 }
 
 /// Turns a send failure saying the collection already holds the written `UID`
@@ -145,7 +107,7 @@ impl WebdavCoroutine for WebdavPut {
 /// that will not hold two resources under one `UID` answers with the
 /// `no-uid-conflict` precondition, and only recommends the 409 it wraps it in.
 /// The precondition is therefore what is matched, exactly as
-/// [`WebdavReport`](crate::rfc4918::report::WebdavReport) matches its own, a
+/// [`webdav_report`](crate::rfc4918::report::webdav_report) matches its own, a
 /// 409 carrying none of it being any of the other conflicts a write meets. It
 /// is read as an element rather than searched for as a substring, so a body
 /// merely quoting the words is not one, and the namespace prefix is ignored,
@@ -175,8 +137,3 @@ const NO_UID_CONFLICT: &str = "no-uid-conflict";
 /// carries its `UID`: `CALDAV:unique-scheduling-object-resource`. Fastmail
 /// refuses a duplicate event with it, in a 403.
 const UNIQUE_SCHEDULING_OBJECT_RESOURCE: &str = "unique-scheduling-object-resource";
-
-#[derive(Debug)]
-enum State {
-    Send(WebdavSendRaw),
-}

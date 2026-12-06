@@ -2,11 +2,10 @@
 
 WebDAV client and server library for Rust
 
-This library is composed of 3 feature-gated layers:
+This library is composed of 2 feature-gated layers:
 
-- Low-level **I/O-free** coroutines: no_std-compatible state machines containing the whole WebDAV logic, usable anywhere
-- Mid-level **light client**: a standard, blocking client wrapping a stream you opened yourself
-- High-level **full client**: the light client plus TCP connections and TLS negotiations handled for you
+- Low-level **I/O-free** coroutines on [io-free](https://github.com/pimalaya/io-free): no_std `async fn`s asking io-http's `HttpSend` of their host, plus the `WebdavClient` and `WebdavClientAsync` trait pair an application implements on its own host (`client` feature)
+- High-level **std client**: a blocking client over io-http's `HttpClientStd`, one connection per origin, TCP and TLS handled for you (`std` feature)
 
 ## Table of contents
 
@@ -22,13 +21,13 @@ This library is composed of 3 feature-gated layers:
 
 ## Features
 
-- **I/O-free coroutines**: no_std state machines, usable from any blocking or async runtime.
+- **I/O-free coroutines**: no_std `async fn`s, usable from any blocking or async runtime, over io-http's layer or an HTTP stack of the application's own.
 - **CalDAV**: calendar collections and calendar object resources, items moved between calendars, with discovery of the calendar home set.
 - **CardDAV**: address book collections and contact cards, with discovery of the address book home set.
-- **Discovery**: current-user-principal lookup and home-set resolution, surfacing redirects to the caller instead of following them.
+- **Discovery**: current-user-principal lookup and home-set resolution, a redirect asked of the host to decide (proposing to stop) instead of followed.
 - **Incremental sync**: collection synchronization with sync tokens, batch multiget and ETag-only enumeration for change detection, on both calendars and address books.
-- **Authentication**: HTTP Basic and Bearer.
-- **Full client**: blocking client with TLS via Rustls (`rustls-ring` default, `rustls-aws`) or Native TLS (`native-tls`), reconnecting when the server closed the connection.
+- **Authentication**: any `Authorization` header value (HTTP Basic, Bearer), held as a secret.
+- **Std client**: blocking client on pimalaya-stream, reopening a connection the server closed; the application picks the TLS provider on pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`).
 - **Server side** (`server` feature): session-free parsers for request bodies and WebDAV headers, plus multistatus and `DAV:error` writers, for a server that owns its HTTP stack.
 
 > [!TIP]

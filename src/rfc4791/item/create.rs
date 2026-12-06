@@ -21,143 +21,88 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "std")]
+//! # fn main() {
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4791::item::create::CaldavItemCreate,
-//!     rfc4918::WebdavAuth,
+//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     rfc4791::item::create::caldav_item_create,
 //! };
 //! use url::Url;
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
 //! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let ical = b"BEGIN:VCALENDAR\r\n...\r\nEND:VCALENDAR\r\n".to_vec();
-//! let mut coroutine = CaldavItemCreate::new(
-//!     &base_url,
-//!     &auth,
-//!     "io-webdav",
-//!     "/dav/calendars/personal/",
-//!     "event-1.ics",
-//!     ical,
+//! let opts = Default::default();
+//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
+//!
+//! let calendar = "/dav/calendars/alice/work/";
+//! let ical = b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".to_vec();
+//! let create = caldav_item_create(
+//!     IO, &base_url, None, "io-webdav", calendar, "event-1.ics", ical,
 //! );
-//! let mut arg = None;
-//!
-//! let created = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(created)) => break created,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
-//!
-//! println!("created {} (etag {:?})", created.id, created.etag);
+//! println!("{}", client.run(create).unwrap().id);
+//! # }
+//! # #[cfg(not(feature = "std"))]
+//! # fn main() {}
 //! ```
-
-use core::mem;
 
 use alloc::{string::String, vec::Vec};
 
-use log::trace;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
+use secrecy::SecretString;
 use url::Url;
 
 use crate::{
-    coroutine::*,
     rfc4791::item::join_path,
     rfc4918::{
-        WebdavAuth, id_from_location,
-        put::{WebdavPut, WebdavPutArgs, duplicate_uid},
+        id_from_location,
+        put::{WebdavPutArgs, duplicate_uid, webdav_put},
         read_etag,
         send::{WebdavSendError, WebdavSendOk},
         sent_href,
     },
 };
 
-/// Coroutine that creates a calendar item.
-#[derive(Debug)]
-pub struct CaldavItemCreate {
-    href: String,
-    state: State,
-}
+/// Creates the calendar item `<calendar_path>/<id>` holding `ical`, refused
+/// when a resource already holds that id.
+pub async fn caldav_item_create<V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    calendar_path: &str,
+    id: &str,
+    ical: Vec<u8>,
+) -> Result<CaldavItemCreateOk, WebdavSendError> {
+    let path = join_path(calendar_path, id);
+    let sent = sent_href(base_url, &path);
 
-impl CaldavItemCreate {
-    /// Builds a new `create-item` coroutine targeting `<calendar_path>/<id>`.
-    pub fn new(
-        base_url: &Url,
-        auth: &WebdavAuth,
-        user_agent: &str,
-        calendar_path: &str,
-        id: &str,
-        ical: Vec<u8>,
-    ) -> Self {
-        let path = join_path(calendar_path, id);
-        let put = WebdavPut::new(WebdavPutArgs {
+    let put = webdav_put(
+        io,
+        WebdavPutArgs {
             base_url,
-            auth,
+            http_auth,
             user_agent,
             path: &path,
             content_type: "text/calendar; charset=utf-8",
             body: ical,
             if_match: None,
             if_none_match: Some("*"),
-        });
-        Self {
-            href: sent_href(base_url, &path),
-            state: State::WebdavPut(put),
-        }
-    }
+        },
+    );
+
+    let WebdavSendOk { response, .. } = put.await.map_err(duplicate_uid)?;
+    let etag = read_etag(&response);
+
+    let href = match response.header("location") {
+        Some(location) if id_from_location(location).is_some() => location.into(),
+        _ => sent,
+    };
+
+    let id = id_from_location(&href).unwrap_or_default();
+    Ok(CaldavItemCreateOk { id, href, etag })
 }
 
-impl WebdavCoroutine for CaldavItemCreate {
-    type Yield = WebdavYield;
-    type Return = Result<CaldavItemCreateOk, WebdavSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::WebdavPut(put) => {
-                let ok = match put.resume(arg) {
-                    WebdavCoroutineState::Yielded(yielded) => {
-                        return WebdavCoroutineState::Yielded(yielded);
-                    }
-                    WebdavCoroutineState::Complete(Err(err)) => {
-                        return WebdavCoroutineState::Complete(Err(duplicate_uid(err)));
-                    }
-                    WebdavCoroutineState::Complete(Ok(ok)) => ok,
-                };
-
-                let WebdavSendOk { response, .. } = ok;
-                let etag = read_etag(&response);
-                let href = match response.header("location") {
-                    Some(location) if id_from_location(location).is_some() => location.into(),
-                    _ => mem::take(&mut self.href),
-                };
-                let id = id_from_location(&href).unwrap_or_default();
-                WebdavCoroutineState::Complete(Ok(CaldavItemCreateOk { id, href, etag }))
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    WebdavPut(WebdavPut),
-}
-
-/// Outcome of a successful [`CaldavItemCreate`] resume.
+/// Outcome of a successful [`caldav_item_create`].
 #[derive(Clone, Debug)]
 pub struct CaldavItemCreateOk {
     /// Item resource id: the `Location` header's last path segment when the

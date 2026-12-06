@@ -6,33 +6,35 @@
 
 mod common;
 
+use std::sync::OnceLock;
+
 use common::*;
+use io_http::{coroutine::HttpRedirectDecision, rfc9110::request::HttpRequest};
 use io_webdav::{
-    coroutine::{WebdavCoroutine, WebdavCoroutineState},
     rfc4918::{
-        DAV, DISPLAYNAME, GETETAG, MULTISTATUS_MAX_DEPTH, RESOURCETYPE, WebdavAuth, WebdavIdError,
-        WebdavMemberFailure, WebdavMultistatusParseError, WebdavNamespace, WebdavPropFailure,
-        WebdavPropItem, WebdavPropValue, WebdavProperty, WebdavResponseEntry, check_collection_id,
-        check_resource_id, collection_id, collection_path,
-        copy::WebdavCopy as CopyResource,
-        delete::WebdavDelete,
+        DAV, DISPLAYNAME, GETETAG, MULTISTATUS_MAX_DEPTH, RESOURCETYPE, WebdavIdError,
+        WebdavMemberFailure, WebdavMultistatus, WebdavMultistatusParseError, WebdavNamespace,
+        WebdavPropFailure, WebdavPropItem, WebdavPropValue, WebdavProperty, WebdavResponseEntry,
+        check_collection_id, check_resource_id, collection_id, collection_path,
+        copy::webdav_copy,
+        delete::webdav_delete,
         encode_id,
-        follow_redirects::{WebdavFollowRedirects, WebdavFollowRedirectsError},
-        get::WebdavGet,
+        follow_redirects::{WebdavFollowRedirectsError, webdav_follow_redirects},
+        get::webdav_get,
         id_from_location,
-        mkcol::WebdavMkcol,
-        r#move::WebdavMove,
-        options::WebdavOptions,
+        mkcol::webdav_mkcol,
+        r#move::webdav_move,
+        options::webdav_options,
         parse_multistatus,
-        propfind::WebdavPropfind,
-        proppatch::WebdavProppatch,
-        put::{WebdavPut, WebdavPutArgs},
+        propfind::webdav_propfind,
+        proppatch::webdav_proppatch,
+        put::{WebdavPutArgs, webdav_put},
         read_etag,
-        report::WebdavReport,
+        report::webdav_report,
         report_query_body,
         request::WebdavRequest,
         resolve, resolve_href,
-        send::{WebdavSendError, WebdavSendRaw},
+        send::{WebdavSendError, webdav_send},
         summarize_body, trace_unrecognized, xmlns_decls,
     },
     rfc6352::addressbook::ADDRESS_DATA,
@@ -40,6 +42,13 @@ use io_webdav::{
 use url::Url;
 
 const UA: &str = "io-webdav/test";
+
+/// The base URL the suite addresses, living as long as the coroutines
+/// borrowing it.
+fn base() -> &'static Url {
+    static BASE: OnceLock<Url> = OnceLock::new();
+    BASE.get_or_init(|| Url::parse("https://dav.example.org/dav/").unwrap())
+}
 
 const CALDAV: WebdavNamespace = WebdavNamespace {
     uri: "urn:ietf:params:xml:ns:caldav",
@@ -49,10 +58,6 @@ const CALENDAR: WebdavProperty = WebdavProperty {
     ns: CALDAV,
     local: "calendar",
 };
-
-fn base() -> Url {
-    Url::parse("https://dav.example.org/dav/").unwrap()
-}
 
 // --- XML generators ---
 
@@ -500,7 +505,7 @@ fn a_parsed_property_keeps_its_whole_text_beside_the_trimmed_one() {
 fn request_carries_host_port_auth_and_conditional_headers() {
     let base = Url::parse("https://dav.example.org:8443/dav/").unwrap();
     let auth = basic_auth("alice", "secret");
-    let request = WebdavRequest::put(&base, &auth, UA, "file.ics")
+    let request = WebdavRequest::put(&base, Some(&auth), UA, "file.ics")
         .content_type_ical()
         .if_match("etag-1")
         .if_none_match("*")
@@ -526,7 +531,7 @@ fn request_carries_host_port_auth_and_conditional_headers() {
 
 #[test]
 fn request_passes_quoted_and_weak_etags_through() {
-    let request = WebdavRequest::delete(&base(), &WebdavAuth::None, UA, "x")
+    let request = WebdavRequest::delete(base(), None, UA, "x")
         .if_match("\"already-quoted\"")
         .body(Vec::new());
     assert!(
@@ -536,7 +541,7 @@ fn request_passes_quoted_and_weak_etags_through() {
             .any(|(n, v)| n == "If-Match" && v == "\"already-quoted\"")
     );
 
-    let request = WebdavRequest::delete(&base(), &WebdavAuth::None, UA, "x")
+    let request = WebdavRequest::delete(base(), None, UA, "x")
         .if_match("W/\"weak\"")
         .body(Vec::new());
     assert!(
@@ -550,13 +555,13 @@ fn request_passes_quoted_and_weak_etags_through() {
 #[test]
 fn request_against_a_hostless_url_omits_the_host_header() {
     let base = Url::parse("urn:example:dav").unwrap();
-    let request = WebdavRequest::options(&base, &WebdavAuth::None, UA, "").body(Vec::new());
+    let request = WebdavRequest::options(&base, None, UA, "").body(Vec::new());
     assert!(request.headers.iter().all(|(n, _)| n != "Host"));
 }
 
 #[test]
 fn content_type_shortcuts_set_the_expected_values() {
-    let request = WebdavRequest::put(&base(), &WebdavAuth::None, UA, "x.vcf")
+    let request = WebdavRequest::put(base(), None, UA, "x.vcf")
         .content_type_vcard()
         .body(Vec::new());
     assert!(
@@ -576,46 +581,45 @@ fn resolve_appends_a_slash_to_slashless_bases() {
 
 #[test]
 fn resolve_falls_back_to_the_base_on_unjoinable_paths() {
-    let url = resolve(&base(), "http://exa mple.org/x");
-    assert_eq!(url, base());
+    let url = resolve(base(), "http://exa mple.org/x");
+    assert_eq!(&url, base());
 }
 
 #[test]
 fn resolve_href_joins_relative_and_rejects_invalid() {
-    let absolute = resolve_href(&base(), "https://other.example.org/p/").unwrap();
+    let absolute = resolve_href(base(), "https://other.example.org/p/").unwrap();
     assert_eq!(absolute.as_str(), "https://other.example.org/p/");
 
-    let relative = resolve_href(&base(), "/principals/alice/").unwrap();
+    let relative = resolve_href(base(), "/principals/alice/").unwrap();
     assert_eq!(
         relative.as_str(),
         "https://dav.example.org/principals/alice/"
     );
 
-    assert!(resolve_href(&base(), "http://exa mple.org/x").is_none());
+    assert!(resolve_href(base(), "http://exa mple.org/x").is_none());
 }
 
 // --- send coroutines ---
 
 #[test]
 fn send_raw_returns_the_response_body() {
-    let request = WebdavRequest::get(&base(), &WebdavAuth::None, UA, "file.txt").body(Vec::new());
-    let mut send = WebdavSendRaw::new(request);
+    let request = WebdavRequest::get(base(), None, UA, "file.txt").body(Vec::new());
+    let send = webdav_send(IO, request);
 
-    let (request, ok) = expect_exchange(&mut send, &http_response("200 OK", &[], "hello"));
+    let (request, ok) = exchange(send, &http_response("200 OK", &[], "hello"));
     let ok = ok.unwrap();
     assert!(request.starts_with("get /dav/file.txt http/1.1\r\n"));
     assert_eq!(ok.body, b"hello");
     assert!(ok.response.body.is_empty());
     assert_eq!(*ok.response.status, 200);
-    assert!(ok.keep_alive);
 }
 
 #[test]
 fn send_raw_maps_failure_statuses_to_http_status() {
-    let request = WebdavRequest::get(&base(), &WebdavAuth::None, UA, "x").body(Vec::new());
-    let mut send = WebdavSendRaw::new(request);
+    let request = WebdavRequest::get(base(), None, UA, "x").body(Vec::new());
+    let send = webdav_send(IO, request);
 
-    let (_, ret) = expect_exchange(&mut send, &http_response("404 Not Found", &[], "nope"));
+    let (_, ret) = exchange(send, &http_response("404 Not Found", &[], "nope"));
     let err = ret.unwrap_err();
     let WebdavSendError::HttpStatus { status, body } = err else {
         panic!("expected HttpStatus, got {err:?}");
@@ -626,64 +630,203 @@ fn send_raw_maps_failure_statuses_to_http_status() {
 
 #[test]
 fn send_raw_rejects_redirects() {
-    let request = WebdavRequest::get(&base(), &WebdavAuth::None, UA, "x").body(Vec::new());
-    let mut send = WebdavSendRaw::new(request);
+    let request = WebdavRequest::get(base(), None, UA, "x").body(Vec::new());
+    let send = webdav_send(IO, request);
 
     let reply = http_response("301 Moved Permanently", &[("Location", "/new")], "");
-    let (_, ret) = expect_exchange(&mut send, &reply);
-    let WebdavSendError::UnexpectedRedirect {
-        url,
-        keep_alive,
-        same_origin,
-    } = ret.unwrap_err()
-    else {
+    let (_, ret) = exchange(send, &reply);
+    let WebdavSendError::UnexpectedRedirect(url) = ret.unwrap_err() else {
         panic!("expected an unexpected redirect");
     };
     assert_eq!(url.as_str(), "https://dav.example.org/new");
-    assert!(keep_alive);
-    assert!(same_origin);
 }
 
 #[test]
 fn send_raw_surfaces_transport_errors() {
-    let request = WebdavRequest::get(&base(), &WebdavAuth::None, UA, "x").body(Vec::new());
-    let mut send = WebdavSendRaw::new(request);
+    let request = WebdavRequest::get(base(), None, UA, "x").body(Vec::new());
+    let send = webdav_send(IO, request);
 
-    let (_, ret) = expect_exchange(&mut send, b"");
+    let (_, ret) = exchange(send, b"");
     assert!(matches!(ret.unwrap_err(), WebdavSendError::Send(_)));
 }
 
+/// The success body comes back raw, beside the URL the request ended at, its
+/// own when nothing redirected it.
 #[test]
 fn follow_redirects_returns_the_success_body() {
-    let request = WebdavRequest::propfind(&base(), &WebdavAuth::None, UA, "").body(Vec::new());
-    let mut send = WebdavFollowRedirects::new(request);
+    let request = WebdavRequest::propfind(base(), None, UA, "").body(Vec::new());
+    let send = webdav_follow_redirects(IO, request);
 
-    let (_, ret) = expect_redirect_exchange(&mut send, &http_response("200 OK", &[], "body"));
+    let (_, ret) = exchange(send, &http_response("200 OK", &[], "body"));
     let ok = ret.unwrap();
     assert_eq!(ok.body, b"body");
     assert!(ok.response.body.is_empty());
+    assert_eq!(ok.url.as_str(), "https://dav.example.org/dav/");
 }
 
 #[test]
 fn follow_redirects_surfaces_the_redirect() {
-    let request = WebdavRequest::propfind(&base(), &WebdavAuth::None, UA, "").body(Vec::new());
-    let mut send = WebdavFollowRedirects::new(request);
-
-    expect_redirect_wants_write(&mut send, None);
-    expect_redirect_wants_read(&mut send);
+    let request = WebdavRequest::propfind(base(), None, UA, "").body(Vec::new());
+    let send = webdav_follow_redirects(IO, request);
 
     let reply = http_response("301 Moved Permanently", &[("Location", "/dav2/")], "");
-    let (url, keep_alive, same_origin) = expect_wants_redirect(&mut send, &reply);
+    let (_, ret) = exchange(send, &reply);
+    let WebdavFollowRedirectsError::UnexpectedRedirect(url) = ret.unwrap_err() else {
+        panic!("expected an unexpected redirect");
+    };
     assert_eq!(url.as_str(), "https://dav.example.org/dav2/");
-    assert!(keep_alive);
-    assert!(same_origin);
+}
+
+/// A discovery is a `PROPFIND`, a safe method io-http asks its host about:
+/// the coroutine proposes to stop, and a host leaving it there fails the
+/// coroutine with the target, nothing more sent.
+#[test]
+fn follow_redirects_asks_a_decision_for_a_propfind() {
+    let request = WebdavRequest::propfind(base(), None, UA, "").body(Vec::new());
+    let send = webdav_follow_redirects(IO, request);
+
+    let run = script(send, vec![send_with(301, &[("Location", "/dav2/")])]);
+    assert_eq!(run.requests().len(), 1);
+
+    let decides = run.decides();
+    assert_eq!(decides.len(), 1);
+    assert_eq!(decides[0].method, "PROPFIND");
+    assert_eq!(decides[0].to.as_str(), "https://dav.example.org/dav2/");
+    assert_eq!(decides[0].proposed, HttpRedirectDecision::Stop);
+
+    let Err(WebdavFollowRedirectsError::UnexpectedRedirect(url)) = run.output else {
+        panic!("expected an unexpected redirect");
+    };
+    assert_eq!(url.as_str(), "https://dav.example.org/dav2/");
+}
+
+/// A host deciding to follow a discovery redirect gets the same `PROPFIND`,
+/// body included, at the target: the credential goes along on
+/// `FollowWithAuth` and is dropped on `FollowWithoutAuth`. The output names
+/// the last target, where the response came from.
+#[test]
+fn follow_redirects_on_a_propfind_follows_as_the_host_decides() {
+    let auth = bearer_auth("t0ken");
+    let body = b"<d:propfind xmlns:d=\"DAV:\"/>".to_vec();
+    let request = WebdavRequest::propfind(base(), Some(&auth), UA, "").body(body.clone());
+    let replies = vec![
+        send_with(301, &[("Location", "/dav2/")]),
+        decide(HttpRedirectDecision::FollowWithAuth),
+        send_with(308, &[("Location", "https://other.example.org/dav/")]),
+        decide(HttpRedirectDecision::FollowWithoutAuth),
+        ok(b"found"),
+    ];
+
+    let run = script(webdav_follow_redirects(IO, request), replies);
+    let ok = run.output.as_ref().unwrap();
+    assert_eq!(ok.body, b"found");
+    assert_eq!(ok.url.as_str(), "https://other.example.org/dav/");
+
+    let decides = run.decides();
+    assert_eq!(decides.len(), 2);
+    assert!(decides[0].same_origin);
+    assert!(!decides[1].same_origin);
+    for decide in &decides {
+        assert_eq!(decide.method, "PROPFIND");
+        assert_eq!(decide.proposed, HttpRedirectDecision::Stop);
+    }
+
+    let requests = run.requests();
+    let urls: Vec<&str> = requests.iter().map(|r| r.url.as_str()).collect();
+    assert_eq!(
+        urls,
+        [
+            "https://dav.example.org/dav/",
+            "https://dav.example.org/dav2/",
+            "https://other.example.org/dav/",
+        ]
+    );
+
+    for request in &requests {
+        assert_eq!(request.method, "PROPFIND");
+        assert_eq!(request.body, body);
+    }
+
+    let auth = |request: &HttpRequest| request.headers.iter().any(|(n, _)| n == "Authorization");
+    assert!(auth(requests[0]));
+    assert!(auth(requests[1]));
+    assert!(!auth(requests[2]));
+}
+
+/// A `GET` asks the host, proposing to stop even on the same origin; a host
+/// deciding to follow gets the next request, the credential going along only
+/// when it says so.
+#[test]
+fn follow_redirects_proposes_to_stop_and_follows_as_the_host_decides() {
+    let auth = bearer_auth("t0ken");
+    let request = WebdavRequest::get(base(), Some(&auth), UA, "a").body(Vec::new());
+    let replies = vec![
+        send_with(302, &[("Location", "/dav/b")]),
+        decide(HttpRedirectDecision::FollowWithAuth),
+        send_with(307, &[("Location", "https://other.example.org/c")]),
+        decide(HttpRedirectDecision::FollowWithoutAuth),
+        ok(b"found"),
+    ];
+
+    let run = script(webdav_follow_redirects(IO, request), replies);
+    assert_eq!(run.output.as_ref().unwrap().body, b"found");
+
+    let decides = run.decides();
+    assert_eq!(decides.len(), 2);
+    assert!(decides[0].same_origin);
+    assert!(!decides[1].same_origin);
+    for decide in &decides {
+        assert_eq!(decide.proposed, HttpRedirectDecision::Stop);
+    }
+
+    let requests = run.requests();
+    let urls: Vec<&str> = requests.iter().map(|r| r.url.as_str()).collect();
+    assert_eq!(
+        urls,
+        [
+            "https://dav.example.org/dav/a",
+            "https://dav.example.org/dav/b",
+            "https://other.example.org/c",
+        ]
+    );
+
+    let auth = |request: &HttpRequest| request.headers.iter().any(|(n, _)| n == "Authorization");
+    assert!(auth(requests[1]));
+    assert!(!auth(requests[2]));
+}
+
+/// Whatever the host decides, the coroutine follows five redirects at most,
+/// a `GET` as a discovery `PROPFIND`.
+#[test]
+fn follow_redirects_stops_after_five_redirects() {
+    let get = WebdavRequest::get(base(), None, UA, "a").body(Vec::new());
+    let propfind = WebdavRequest::propfind(base(), None, UA, "a").body(Vec::new());
+
+    for request in [get, propfind] {
+        let mut replies = Vec::new();
+
+        for _ in 0..5 {
+            replies.push(send_with(302, &[("Location", "/dav/a")]));
+            replies.push(decide(HttpRedirectDecision::FollowWithAuth));
+        }
+
+        replies.push(send_with(302, &[("Location", "/dav/a")]));
+
+        let run = script(webdav_follow_redirects(IO, request), replies);
+        assert_eq!(run.requests().len(), 6);
+        assert_eq!(run.decides().len(), 5);
+        assert!(matches!(
+            run.output,
+            Err(WebdavFollowRedirectsError::UnexpectedRedirect(_))
+        ));
+    }
 }
 
 #[test]
 fn follow_redirects_maps_failure_statuses_and_transport_errors() {
-    let request = WebdavRequest::propfind(&base(), &WebdavAuth::None, UA, "").body(Vec::new());
-    let mut send = WebdavFollowRedirects::new(request);
-    let (_, ret) = expect_redirect_exchange(&mut send, &http_response("403 Forbidden", &[], "no"));
+    let request = WebdavRequest::propfind(base(), None, UA, "").body(Vec::new());
+    let send = webdav_follow_redirects(IO, request);
+    let (_, ret) = exchange(send, &http_response("403 Forbidden", &[], "no"));
     let err = ret.unwrap_err();
     let WebdavFollowRedirectsError::HttpStatus { status, body } = err else {
         panic!("expected HttpStatus, got {err:?}");
@@ -691,9 +834,9 @@ fn follow_redirects_maps_failure_statuses_and_transport_errors() {
     assert_eq!(status, 403);
     assert_eq!(body, "no");
 
-    let request = WebdavRequest::propfind(&base(), &WebdavAuth::None, UA, "").body(Vec::new());
-    let mut send = WebdavFollowRedirects::new(request);
-    let (_, ret) = expect_redirect_exchange(&mut send, b"");
+    let request = WebdavRequest::propfind(base(), None, UA, "").body(Vec::new());
+    let send = webdav_follow_redirects(IO, request);
+    let (_, ret) = exchange(send, b"");
     assert!(matches!(
         ret.unwrap_err(),
         WebdavFollowRedirectsError::Send(_)
@@ -704,27 +847,30 @@ fn follow_redirects_maps_failure_statuses_and_transport_errors() {
 
 #[test]
 fn get_returns_the_raw_body() {
-    let mut get = WebdavGet::new(&base(), &WebdavAuth::None, UA, "calendars/personal/e.ics");
-    let (request, ret) = expect_exchange(&mut get, &http_response("200 OK", &[], "ICS"));
+    let get = webdav_get(IO, base(), None, UA, "calendars/personal/e.ics");
+    let (request, ret) = exchange(get, &http_response("200 OK", &[], "ICS"));
     assert!(request.starts_with("get /dav/calendars/personal/e.ics http/1.1\r\n"));
     assert_eq!(ret.unwrap().body, b"ICS");
 }
 
 #[test]
 fn put_carries_preconditions_and_content_type() {
-    let mut put = WebdavPut::new(WebdavPutArgs {
-        base_url: &base(),
-        auth: &WebdavAuth::None,
-        user_agent: UA,
-        path: "calendars/personal/e.ics",
-        content_type: "text/calendar; charset=utf-8",
-        body: b"BEGIN:VCALENDAR".to_vec(),
-        if_match: Some("etag-1"),
-        if_none_match: Some("*"),
-    });
+    let put = webdav_put(
+        IO,
+        WebdavPutArgs {
+            base_url: base(),
+            http_auth: None,
+            user_agent: UA,
+            path: "calendars/personal/e.ics",
+            content_type: "text/calendar; charset=utf-8",
+            body: b"BEGIN:VCALENDAR".to_vec(),
+            if_match: Some("etag-1"),
+            if_none_match: Some("*"),
+        },
+    );
 
     let reply = http_response("201 Created", &[("ETag", "\"etag-2\"")], "");
-    let (request, ret) = expect_exchange(&mut put, &reply);
+    let (request, ret) = exchange(put, &reply);
     assert!(request.starts_with("put /dav/calendars/personal/e.ics http/1.1\r\n"));
     assert!(request.contains("content-type: text/calendar; charset=utf-8\r\n"));
     assert!(request.contains("if-match: \"etag-1\"\r\n"));
@@ -737,37 +883,37 @@ fn put_carries_preconditions_and_content_type() {
 
 #[test]
 fn delete_carries_the_optional_if_match() {
-    let mut delete = WebdavDelete::new(&base(), &WebdavAuth::None, UA, "x.ics", Some("etag-1"));
-    let (request, ret) = expect_exchange(&mut delete, &http_response("204 No Content", &[], ""));
+    let delete = webdav_delete(IO, base(), None, UA, "x.ics", Some("etag-1"));
+    let (request, ret) = exchange(delete, &http_response("204 No Content", &[], ""));
     assert!(request.starts_with("delete /dav/x.ics http/1.1\r\n"));
     assert!(request.contains("if-match: \"etag-1\"\r\n"));
     ret.unwrap();
 
-    let mut delete = WebdavDelete::new(&base(), &WebdavAuth::None, UA, "x.ics", None);
-    let (request, ret) = expect_exchange(&mut delete, &http_response("204 No Content", &[], ""));
+    let delete = webdav_delete(IO, base(), None, UA, "x.ics", None);
+    let (request, ret) = exchange(delete, &http_response("204 No Content", &[], ""));
     assert!(!request.contains("if-match"));
     ret.unwrap();
 }
 
 #[test]
 fn a_weak_etag_is_read_whole_and_sent_back_whole() {
-    let request = WebdavRequest::get(&base(), &WebdavAuth::None, UA, "x.ics").body(Vec::new());
-    let mut get = WebdavSendRaw::new(request);
+    let request = WebdavRequest::get(base(), None, UA, "x.ics").body(Vec::new());
+    let get = webdav_send(IO, request);
     let reply = http_response("200 OK", &[("ETag", "W/\"etag-2\"")], "");
-    let (_, ret) = expect_exchange(&mut get, &reply);
+    let (_, ret) = exchange(get, &reply);
 
     let etag = read_etag(&ret.unwrap().response).unwrap();
     assert_eq!(etag, "W/\"etag-2\"");
 
-    let mut delete = WebdavDelete::new(&base(), &WebdavAuth::None, UA, "x.ics", Some(&etag));
-    let (request, _) = expect_exchange(&mut delete, &http_response("204 No Content", &[], ""));
+    let delete = webdav_delete(IO, base(), None, UA, "x.ics", Some(&etag));
+    let (request, _) = exchange(delete, &http_response("204 No Content", &[], ""));
     assert!(request.contains("if-match: w/\"etag-2\"\r\n"));
 }
 
 #[test]
 fn a_strong_etag_starting_like_a_weak_one_is_quoted() {
-    let mut delete = WebdavDelete::new(&base(), &WebdavAuth::None, UA, "x.ics", Some("W/abc"));
-    let (request, _) = expect_exchange(&mut delete, &http_response("204 No Content", &[], ""));
+    let delete = webdav_delete(IO, base(), None, UA, "x.ics", Some("W/abc"));
+    let (request, _) = exchange(delete, &http_response("204 No Content", &[], ""));
     assert!(request.contains("if-match: \"w/abc\"\r\n"));
 }
 
@@ -787,8 +933,8 @@ fn delete_copy_and_move_fail_on_a_multistatus_naming_a_failed_member() {
         status: Some(423),
     }];
 
-    let mut delete = WebdavDelete::new(&base(), &WebdavAuth::None, UA, "personal/", None);
-    let (_, ret) = expect_exchange(&mut delete, &reply);
+    let delete = webdav_delete(IO, base(), None, UA, "personal/", None);
+    let (_, ret) = exchange(delete, &reply);
     let err = ret.expect_err("DELETE answered 207 passed for a success");
     assert!(matches!(&err, WebdavSendError::MemberFailures(failures) if *failures == locked));
     assert_eq!(
@@ -796,36 +942,21 @@ fn delete_copy_and_move_fail_on_a_multistatus_naming_a_failed_member() {
         "WebDAV server failed on /dav/personal/locked.ics (423)"
     );
 
-    let mut copy = CopyResource::new(
-        &base(),
-        &WebdavAuth::None,
-        UA,
-        "personal/",
-        "/dav/copy/",
-        true,
-        0,
-    );
-    let (_, ret) = expect_exchange(&mut copy, &reply);
+    let copy = webdav_copy(IO, base(), None, UA, "personal/", "/dav/copy/", true, 0);
+    let (_, ret) = exchange(copy, &reply);
     let err = ret.expect_err("COPY answered 207 passed for a success");
     assert!(matches!(err, WebdavSendError::MemberFailures(failures) if failures == locked));
 
-    let mut mv = WebdavMove::new(
-        &base(),
-        &WebdavAuth::None,
-        UA,
-        "personal/",
-        "/dav/moved/",
-        false,
-    );
-    let (_, ret) = expect_exchange(&mut mv, &reply);
+    let mv = webdav_move(IO, base(), None, UA, "personal/", "/dav/moved/", false);
+    let (_, ret) = exchange(mv, &reply);
     let err = ret.expect_err("MOVE answered 207 passed for a success");
     assert!(matches!(err, WebdavSendError::MemberFailures(failures) if failures == locked));
 }
 
 #[test]
 fn delete_tells_a_multistatus_it_cannot_read_from_a_success() {
-    let mut delete = WebdavDelete::new(&base(), &WebdavAuth::None, UA, "personal/", None);
-    let (_, ret) = expect_exchange(&mut delete, &multistatus_response(""));
+    let delete = webdav_delete(IO, base(), None, UA, "personal/", None);
+    let (_, ret) = exchange(delete, &multistatus_response(""));
     assert!(matches!(
         ret.unwrap_err(),
         WebdavSendError::Multistatus(WebdavMultistatusParseError::Incomplete(0))
@@ -837,8 +968,8 @@ fn delete_tells_a_multistatus_it_cannot_read_from_a_success() {
         <d:status>HTTP/1.1 204 No Content</d:status>
       </d:response>
     </d:multistatus>"#;
-    let mut delete = WebdavDelete::new(&base(), &WebdavAuth::None, UA, "personal/", None);
-    let (_, ret) = expect_exchange(&mut delete, &multistatus_response(done));
+    let delete = webdav_delete(IO, base(), None, UA, "personal/", None);
+    let (_, ret) = exchange(delete, &multistatus_response(done));
     ret.unwrap();
 }
 
@@ -846,19 +977,19 @@ fn delete_tells_a_multistatus_it_cannot_read_from_a_success() {
 fn a_header_value_carrying_a_control_byte_is_never_sent() {
     let injected = "x\r\nDepth: infinity";
 
-    let delete = WebdavRequest::delete(&base(), &WebdavAuth::None, UA, "x")
+    let delete = WebdavRequest::delete(base(), None, UA, "x")
         .if_match(injected)
         .body(Vec::new());
-    let put = WebdavRequest::put(&base(), &WebdavAuth::None, UA, "x")
+    let put = WebdavRequest::put(base(), None, UA, "x")
         .if_none_match(injected)
         .body(Vec::new());
-    let mv = WebdavRequest::r#move(&base(), &WebdavAuth::None, UA, "x")
+    let mv = WebdavRequest::r#move(base(), None, UA, "x")
         .destination("/dav/y\n")
         .body(Vec::new());
-    let typed = WebdavRequest::put(&base(), &WebdavAuth::None, UA, "x")
+    let typed = WebdavRequest::put(base(), None, UA, "x")
         .content_type("text/calendar\u{7f}")
         .body(Vec::new());
-    let agent = WebdavRequest::get(&base(), &WebdavAuth::None, "ua\0", "x").body(Vec::new());
+    let agent = WebdavRequest::get(base(), None, "ua\0", "x").body(Vec::new());
 
     for (request, header) in [
         (delete, "If-Match"),
@@ -867,25 +998,20 @@ fn a_header_value_carrying_a_control_byte_is_never_sent() {
         (typed, "Content-Type"),
         (agent, "User-Agent"),
     ] {
-        match WebdavSendRaw::new(request).resume(None) {
-            WebdavCoroutineState::Complete(Err(WebdavSendError::InvalidHeader(name))) => {
-                assert_eq!(name, header);
-            }
-            state => panic!("expected a refusal, got {state:?}"),
+        match script(webdav_send(IO, request), Vec::new()).output {
+            Err(WebdavSendError::InvalidHeader(name)) => assert_eq!(name, header),
+            output => panic!("expected a refusal, got {output:?}"),
         }
     }
 }
 
 #[test]
 fn a_discovery_request_carrying_a_control_byte_is_never_sent() {
-    let request =
-        WebdavRequest::propfind(&base(), &WebdavAuth::None, "ua\r\nX: y", "").body(Vec::new());
+    let request = WebdavRequest::propfind(base(), None, "ua\r\nX: y", "").body(Vec::new());
 
-    match WebdavFollowRedirects::new(request).resume(None) {
-        WebdavCoroutineState::Complete(Err(WebdavFollowRedirectsError::InvalidHeader(name))) => {
-            assert_eq!(name, "User-Agent");
-        }
-        state => panic!("expected a refusal, got {state:?}"),
+    match script(webdav_follow_redirects(IO, request), Vec::new()).output {
+        Err(WebdavFollowRedirectsError::InvalidHeader(name)) => assert_eq!(name, "User-Agent"),
+        output => panic!("expected a refusal, got {output:?}"),
     }
 }
 
@@ -894,15 +1020,15 @@ fn an_encoded_id_is_sent_and_returned_as_it_stands() {
     let id = encode_id("50% off/été?.ics");
     assert_eq!(id, "50%25%20off%2F%C3%A9t%C3%A9%3F.ics");
 
-    let request = WebdavRequest::put(&base(), &WebdavAuth::None, UA, &format!("/dav/{id}"));
+    let request = WebdavRequest::put(base(), None, UA, &format!("/dav/{id}"));
     assert_eq!(request.body(Vec::new()).url.path(), format!("/dav/{id}"));
 }
 
 #[test]
 fn options_exposes_the_dav_header() {
-    let mut options = WebdavOptions::new(&base(), &WebdavAuth::None, UA, "");
+    let options = webdav_options(IO, base(), None, UA, "");
     let reply = http_response("200 OK", &[("DAV", "1, 3, calendar-access")], "");
-    let (request, ret) = expect_exchange(&mut options, &reply);
+    let (request, ret) = exchange(options, &reply);
     assert!(request.starts_with("options /dav/ http/1.1\r\n"));
     let ok = ret.unwrap();
     assert_eq!(ok.response.header("dav"), Some("1, 3, calendar-access"));
@@ -910,15 +1036,16 @@ fn options_exposes_the_dav_header() {
 
 #[test]
 fn mkcol_sends_the_extended_body() {
-    let mut mkcol = WebdavMkcol::new(
-        &base(),
-        &WebdavAuth::None,
+    let mkcol = webdav_mkcol(
+        IO,
+        base(),
+        None,
         UA,
         "books/contacts/",
         &[CALENDAR],
         &[(DISPLAYNAME, WebdavPropValue::Text("Contacts"))],
     );
-    let (request, ret) = expect_exchange(&mut mkcol, &http_response("201 Created", &[], ""));
+    let (request, ret) = exchange(mkcol, &http_response("201 Created", &[], ""));
     assert!(request.starts_with("mkcol /dav/books/contacts/ http/1.1\r\n"));
     assert!(request.contains("<d:resourcetype><d:collection/><c:calendar/></d:resourcetype>"));
     assert!(request.contains("<d:displayname>contacts</d:displayname>"));
@@ -927,8 +1054,8 @@ fn mkcol_sends_the_extended_body() {
 
 #[test]
 fn propfind_parses_the_multistatus() {
-    let mut propfind: WebdavPropfind =
-        WebdavPropfind::new(&base(), &WebdavAuth::None, UA, "", 1, &[DISPLAYNAME]);
+    let propfind =
+        webdav_propfind::<WebdavMultistatus, _>(IO, base(), None, UA, "", 1, &[DISPLAYNAME]);
     let xml = r#"<d:multistatus xmlns:d="DAV:">
       <d:response>
         <d:href>/dav/personal/</d:href>
@@ -939,7 +1066,7 @@ fn propfind_parses_the_multistatus() {
       </d:response>
     </d:multistatus>"#;
 
-    let (request, ret) = expect_exchange(&mut propfind, &multistatus_response(xml));
+    let (request, ret) = exchange(propfind, &multistatus_response(xml));
     assert!(request.starts_with("propfind /dav/ http/1.1\r\n"));
     assert!(request.contains("depth: 1\r\n"));
     assert!(request.contains("<d:displayname/>"));
@@ -950,16 +1077,17 @@ fn propfind_parses_the_multistatus() {
 
 #[test]
 fn proppatch_sends_the_propertyupdate_body() {
-    let mut proppatch = WebdavProppatch::new(
-        &base(),
-        &WebdavAuth::None,
+    let proppatch = webdav_proppatch(
+        IO,
+        base(),
+        None,
         UA,
         "personal/",
         &[(DISPLAYNAME, WebdavPropValue::Text("Renamed"))],
         &[GETETAG],
     );
-    let (request, ret) = expect_exchange(
-        &mut proppatch,
+    let (request, ret) = exchange(
+        proppatch,
         &multistatus_response("<d:multistatus xmlns:d=\"DAV:\"/>"),
     );
     assert!(request.starts_with("proppatch /dav/personal/ http/1.1\r\n"));
@@ -972,10 +1100,9 @@ fn proppatch_sends_the_propertyupdate_body() {
 #[test]
 fn report_sends_the_query_body_and_parses_the_multistatus() {
     let body = report_query_body(CALENDAR, &[], &[GETETAG], "");
-    let mut report: WebdavReport =
-        WebdavReport::new(&base(), &WebdavAuth::None, UA, "personal/", 1, body);
-    let (request, ret) = expect_exchange(
-        &mut report,
+    let report = webdav_report::<WebdavMultistatus, _>(IO, base(), None, UA, "personal/", 1, body);
+    let (request, ret) = exchange(
+        report,
         &multistatus_response("<d:multistatus xmlns:d=\"DAV:\"/>"),
     );
     assert!(request.starts_with("report /dav/personal/ http/1.1\r\n"));
@@ -987,13 +1114,12 @@ fn report_sends_the_query_body_and_parses_the_multistatus() {
 #[test]
 fn report_names_an_unimplemented_report_and_leaves_the_rest_alone() {
     let body = report_query_body(CALENDAR, &[], &[GETETAG], "");
-    let mut report: WebdavReport =
-        WebdavReport::new(&base(), &WebdavAuth::None, UA, "personal/", 1, body);
+    let report = webdav_report::<WebdavMultistatus, _>(IO, base(), None, UA, "personal/", 1, body);
     let refusal = r#"<d:error xmlns:d="DAV:" xmlns:s="http://sabredav.org/ns">
       <s:exception>Sabre\DAV\Exception\ReportNotSupported</s:exception>
       <d:supported-report/>
     </d:error>"#;
-    let (_, ret) = expect_exchange(&mut report, &http_response("403 Forbidden", &[], refusal));
+    let (_, ret) = exchange(report, &http_response("403 Forbidden", &[], refusal));
 
     let err = ret.unwrap_err();
     assert!(matches!(
@@ -1005,23 +1131,18 @@ fn report_names_an_unimplemented_report_and_leaves_the_rest_alone() {
     assert!(message.contains("ReportNotSupported"));
 
     let body = report_query_body(CALENDAR, &[], &[GETETAG], "");
-    let mut report: WebdavReport =
-        WebdavReport::new(&base(), &WebdavAuth::None, UA, "personal/", 1, body);
-    let (_, ret) = expect_exchange(
-        &mut report,
-        &http_response("405 Method Not Allowed", &[], ""),
-    );
+    let report = webdav_report::<WebdavMultistatus, _>(IO, base(), None, UA, "personal/", 1, body);
+    let (_, ret) = exchange(report, &http_response("405 Method Not Allowed", &[], ""));
     assert!(ret.unwrap_err().to_string().ends_with("(HTTP 405)"));
 
     let body = report_query_body(CALENDAR, &[], &[GETETAG], "");
-    let mut report: WebdavReport =
-        WebdavReport::new(&base(), &WebdavAuth::None, UA, "personal/", 1, body);
+    let report = webdav_report::<WebdavMultistatus, _>(IO, base(), None, UA, "personal/", 1, body);
     let redirect = http_response(
         "302 Found",
         &[("Location", "https://elsewhere.example.org/")],
         "",
     );
-    let (_, ret) = expect_exchange(&mut report, &redirect);
+    let (_, ret) = exchange(report, &redirect);
 
     assert!(matches!(
         ret.unwrap_err(),
@@ -1032,13 +1153,12 @@ fn report_names_an_unimplemented_report_and_leaves_the_rest_alone() {
 #[test]
 fn report_leaves_a_refusal_quoting_the_precondition_alone() {
     let body = report_query_body(CALENDAR, &[], &[GETETAG], "");
-    let mut report: WebdavReport =
-        WebdavReport::new(&base(), &WebdavAuth::None, UA, "personal/", 1, body);
+    let report = webdav_report::<WebdavMultistatus, _>(IO, base(), None, UA, "personal/", 1, body);
     let refusal = r#"<d:error xmlns:d="DAV:">
       <d:need-privileges/>
       <d:responsedescription>supported-report-set is protected</d:responsedescription>
     </d:error>"#;
-    let (_, ret) = expect_exchange(&mut report, &http_response("403 Forbidden", &[], refusal));
+    let (_, ret) = exchange(report, &http_response("403 Forbidden", &[], refusal));
 
     let err = ret.unwrap_err();
     assert!(
@@ -1049,24 +1169,16 @@ fn report_leaves_a_refusal_quoting_the_precondition_alone() {
 
 #[test]
 fn copy_and_move_carry_destination_overwrite_and_depth() {
-    let mut copy = CopyResource::new(
-        &base(),
-        &WebdavAuth::None,
-        UA,
-        "a.ics",
-        "/dav/b.ics",
-        true,
-        0,
-    );
-    let (request, ret) = expect_exchange(&mut copy, &http_response("201 Created", &[], ""));
+    let copy = webdav_copy(IO, base(), None, UA, "a.ics", "/dav/b.ics", true, 0);
+    let (request, ret) = exchange(copy, &http_response("201 Created", &[], ""));
     assert!(request.starts_with("copy /dav/a.ics http/1.1\r\n"));
     assert!(request.contains("destination: /dav/b.ics\r\n"));
     assert!(request.contains("overwrite: t\r\n"));
     assert!(request.contains("depth: 0\r\n"));
     ret.unwrap();
 
-    let mut mv = WebdavMove::new(&base(), &WebdavAuth::None, UA, "a.ics", "/dav/c.ics", false);
-    let (request, ret) = expect_exchange(&mut mv, &http_response("201 Created", &[], ""));
+    let mv = webdav_move(IO, base(), None, UA, "a.ics", "/dav/c.ics", false);
+    let (request, ret) = exchange(mv, &http_response("201 Created", &[], ""));
     assert!(request.starts_with("move /dav/a.ics http/1.1\r\n"));
     assert!(request.contains("destination: /dav/c.ics\r\n"));
     assert!(request.contains("overwrite: f\r\n"));
@@ -1279,5 +1391,63 @@ fn a_resource_id_climbing_out_of_its_collection_is_refused() {
         "..ics",
     ] {
         assert_eq!(check_resource_id(id), Ok(()), "{id:?}");
+    }
+}
+
+/// A redirect target holding a password and a token prints neither, in the
+/// message or in the `Debug` of either send's error, its field keeping it
+/// whole.
+#[test]
+fn redirect_error_keeps_no_userinfo_nor_query() {
+    let location = "https://alice:hunter2@other.example.org/dav/?token=s3cr3t";
+    let reply = || http_response("301 Moved Permanently", &[("Location", location)], "");
+
+    let request = WebdavRequest::get(base(), None, UA, "x").body(Vec::new());
+    let (_, ret) = exchange(webdav_send(IO, request), &reply());
+    let err = ret.unwrap_err();
+    let shown = format!("{err} {err:?}");
+    assert!(matches!(&err, WebdavSendError::UnexpectedRedirect(url) if url.as_str() == location));
+
+    let request = WebdavRequest::propfind(base(), None, UA, "").body(Vec::new());
+    let (_, ret) = exchange(webdav_follow_redirects(IO, request), &reply());
+    let err = ret.unwrap_err();
+    let shown = format!("{shown} {err} {err:?}");
+    assert!(matches!(
+        &err,
+        WebdavFollowRedirectsError::UnexpectedRedirect(url) if url.as_str() == location
+    ));
+
+    assert!(!shown.contains("hunter2"), "{shown}");
+    assert!(!shown.contains("s3cr3t"), "{shown}");
+    assert!(shown.contains("other.example.org"), "{shown}");
+}
+
+/// A 300, a 304 or a 305 is no redirect, whatever `Location` it carries
+/// (io-http's `HttpRedirect` reads 301, 302, 303, 307 and 308 alone): it fails
+/// a request with its status, and a discovery asks the host nothing.
+#[test]
+fn a_300_304_or_305_with_a_location_fails_with_its_status() {
+    for status in [300, 304, 305] {
+        let location = [("Location", "/dav/b")];
+
+        let request = WebdavRequest::get(base(), None, UA, "a").body(Vec::new());
+        let run = script(webdav_send(IO, request), vec![send_with(status, &location)]);
+        let err = run.output.unwrap_err();
+        assert!(
+            matches!(err, WebdavSendError::HttpStatus { status: got, .. } if got == status),
+            "{err:?}"
+        );
+
+        let request = WebdavRequest::propfind(base(), None, UA, "").body(Vec::new());
+        let run = script(
+            webdav_follow_redirects(IO, request),
+            vec![send_with(status, &location)],
+        );
+        assert!(run.decides().is_empty());
+        let err = run.output.unwrap_err();
+        assert!(
+            matches!(err, WebdavFollowRedirectsError::HttpStatus { status: got, .. } if got == status),
+            "{err:?}"
+        );
     }
 }

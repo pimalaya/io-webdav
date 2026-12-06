@@ -5,106 +5,56 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "std")]
+//! # fn main() {
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4918::{WebdavAuth, r#move::WebdavMove},
+//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     rfc4918::r#move::webdav_move,
 //! };
 //! use url::Url;
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
 //! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let mut coroutine = WebdavMove::new(
-//!     &base_url,
-//!     &auth,
-//!     "io-webdav",
-//!     "/dav/calendars/personal/event-1.ics",
-//!     "/dav/calendars/work/event-1.ics",
-//!     false,
-//! );
-//! let mut arg = None;
+//! let opts = Default::default();
+//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
 //!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(_)) => break,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! }
+//! let (from, to) = ("/dav/a.ics", "https://dav.example.org/dav/b.ics");
+//! let coroutine = webdav_move(
+//!     IO, &base_url, None, "io-webdav", from, to, false,
+//! );
+//! client.run(coroutine).unwrap();
+//! # }
+//! # #[cfg(not(feature = "std"))]
+//! # fn main() {}
 //! ```
 
 use alloc::vec::Vec;
 
-use log::trace;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
+use secrecy::SecretString;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    rfc4918::{
-        WebdavAuth,
-        request::WebdavRequest,
-        send::{WebdavSendError, WebdavSendOk, WebdavSendRaw, check_members},
-    },
-    webdav_try,
+use crate::rfc4918::{
+    request::WebdavRequest,
+    send::{WebdavSendError, WebdavSendOk, check_members, webdav_send},
 };
 
-/// Coroutine that runs a `MOVE` of `path` to `destination`, failing on a 207
-/// that names the members the server could not move (RFC 4918 §9.9.4).
-#[derive(Debug)]
-pub struct WebdavMove {
-    state: State,
-}
+/// Runs a `MOVE` of `path` to `destination`, failing on a 207 that names the
+/// members the server could not move (RFC 4918 §9.9.4).
+pub async fn webdav_move<V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    path: &str,
+    destination: &str,
+    overwrite: bool,
+) -> Result<WebdavSendOk<Vec<u8>>, WebdavSendError> {
+    let request = WebdavRequest::r#move(base_url, http_auth, user_agent, path)
+        .destination(destination)
+        .overwrite(overwrite)
+        .body(Vec::new());
 
-impl WebdavMove {
-    /// Builds a new `MOVE` coroutine.
-    pub fn new(
-        base_url: &Url,
-        auth: &WebdavAuth,
-        user_agent: &str,
-        path: &str,
-        destination: &str,
-        overwrite: bool,
-    ) -> Self {
-        let request = WebdavRequest::r#move(base_url, auth, user_agent, path)
-            .destination(destination)
-            .overwrite(overwrite)
-            .body(Vec::new());
-        Self {
-            state: State::Send(WebdavSendRaw::new(request)),
-        }
-    }
-}
-
-impl WebdavCoroutine for WebdavMove {
-    type Yield = WebdavYield;
-    type Return = Result<WebdavSendOk<Vec<u8>>, WebdavSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::Send(send) => {
-                let ok = webdav_try!(send, arg);
-                WebdavCoroutineState::Complete(check_members(ok))
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    Send(WebdavSendRaw),
+    let ok = webdav_send(io, request).await?;
+    check_members(ok)
 }

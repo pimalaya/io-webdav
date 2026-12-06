@@ -9,12 +9,6 @@
 //! cargo test --test fastmail -- --ignored
 //! ```
 
-#![cfg(any(
-    feature = "rustls-ring",
-    feature = "rustls-aws",
-    feature = "native-tls"
-))]
-
 mod common;
 
 use std::env;
@@ -28,7 +22,7 @@ fn caldav() {
 
     common::live::caldav(
         "https://caldav.fastmail.com/dav/",
-        common::basic_auth(&email, &password),
+        Some(common::basic_auth(&email, &password)),
     );
 }
 
@@ -41,7 +35,7 @@ fn caldav_move() {
     let password = env::var("FASTMAIL_APP_PASSWORD").expect("FASTMAIL_APP_PASSWORD not set");
     common::live::caldav_move(
         "https://caldav.fastmail.com/dav/",
-        common::basic_auth(&email, &password),
+        Some(common::basic_auth(&email, &password)),
     );
 }
 
@@ -54,6 +48,6 @@ fn carddav() {
 
     common::live::carddav(
         "https://carddav.fastmail.com/dav/",
-        common::basic_auth(&email, &password),
+        Some(common::basic_auth(&email, &password)),
     );
 }

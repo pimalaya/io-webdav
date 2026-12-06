@@ -7,124 +7,79 @@
 //! [`WebdavMultistatus`], or a [`WebdavMultistatusOf`] reading the properties
 //! into a serde type.
 //!
+//! [`WebdavMultistatus`]: crate::rfc4918::WebdavMultistatus
 //! [`WebdavMultistatusOf`]: crate::rfc4918::typed::WebdavMultistatusOf
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "std")]
+//! # fn main() {
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
+//!     client::{IO, WebdavClient, WebdavClientStd},
 //!     rfc4918::{
-//!         DISPLAYNAME, RESOURCETYPE, WebdavAuth, propfind::WebdavPropfind,
+//!         DISPLAYNAME, RESOURCETYPE, propfind::webdav_propfind,
 //!         typed::WebdavMultistatusOf,
 //!     },
 //! };
 //! use serde::Deserialize;
 //! use url::Url;
 //!
-//! #[derive(Debug, Deserialize)]
+//! #[derive(Debug, Default, Deserialize)]
 //! struct Props {
 //!     displayname: Option<String>,
 //! }
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
 //! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let props = [RESOURCETYPE, DISPLAYNAME];
-//! let mut coroutine =
-//!     WebdavPropfind::<WebdavMultistatusOf<Props>>::new(&base_url, &auth, "io-webdav", "/dav/", 1, &props);
-//! let mut arg = None;
+//! let opts = Default::default();
+//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
 //!
-//! let multistatus = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(multistatus)) => break multistatus,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
+//! let props = [RESOURCETYPE, DISPLAYNAME];
+//! let propfind = webdav_propfind::<WebdavMultistatusOf<Props>, _>(
+//!     IO, &base_url, None, "io-webdav", "/dav/", 1, &props,
+//! );
+//! let multistatus = client.run(propfind).unwrap();
 //!
 //! for response in &multistatus.responses {
 //!     println!("{}: {:?}", response.href, response.props.displayname);
 //! }
+//! # }
+//! # #[cfg(not(feature = "std"))]
+//! # fn main() {}
 //! ```
 
-use core::marker::PhantomData;
-
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use log::trace;
+use secrecy::SecretString;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    rfc4918::{
-        WebdavAuth, WebdavMultistatus, WebdavMultistatusParse, WebdavProperty, body_text,
-        propfind_body,
-        request::WebdavRequest,
-        send::{WebdavSendError, WebdavSendRaw},
-    },
-    webdav_try,
+use crate::rfc4918::{
+    WebdavMultistatusParse, WebdavProperty, body_text, propfind_body,
+    request::WebdavRequest,
+    send::{WebdavSendError, webdav_send},
 };
 
-/// Coroutine that runs a `PROPFIND` and parses the multistatus body into `M`.
-#[derive(Debug)]
-pub struct WebdavPropfind<M = WebdavMultistatus> {
-    state: State,
-    multistatus: PhantomData<fn() -> M>,
-}
+/// Runs a `PROPFIND` requesting `props` against `path` (relative to
+/// `base_url`) with the given `depth`, and parses the multistatus body into
+/// `M`: a [`WebdavMultistatus`](crate::rfc4918::WebdavMultistatus) or a typed
+/// multistatus.
+pub async fn webdav_propfind<M: WebdavMultistatusParse, V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    path: &str,
+    depth: u8,
+    props: &[WebdavProperty],
+) -> Result<M, WebdavSendError> {
+    let request = WebdavRequest::propfind(base_url, http_auth, user_agent, path)
+        .depth(depth)
+        .content_type_xml()
+        .body(propfind_body(props));
 
-impl<M: WebdavMultistatusParse> WebdavPropfind<M> {
-    /// Builds a new `PROPFIND` coroutine requesting `props` against `path`
-    /// (relative to `base_url`) with the given `depth`.
-    pub fn new(
-        base_url: &Url,
-        auth: &WebdavAuth,
-        user_agent: &str,
-        path: &str,
-        depth: u8,
-        props: &[WebdavProperty],
-    ) -> Self {
-        let request = WebdavRequest::propfind(base_url, auth, user_agent, path)
-            .depth(depth)
-            .content_type_xml()
-            .body(propfind_body(props));
-        Self {
-            state: State::Send(WebdavSendRaw::new(request)),
-            multistatus: PhantomData,
-        }
-    }
-}
-
-impl<M: WebdavMultistatusParse> WebdavCoroutine for WebdavPropfind<M> {
-    type Yield = WebdavYield;
-    type Return = Result<M, WebdavSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::Send(send) => {
-                let ok = webdav_try!(send, arg);
-                let xml = body_text(&ok.body);
-                trace!("received multistatus body {xml}");
-                WebdavCoroutineState::Complete(M::parse(&xml).map_err(Into::into))
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    Send(WebdavSendRaw),
+    let ok = webdav_send(io, request).await?;
+    let xml = body_text(&ok.body);
+    trace!("received multistatus body {xml}");
+    Ok(M::parse(&xml)?)
 }

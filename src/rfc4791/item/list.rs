@@ -9,71 +9,49 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "std")]
+//! # fn main() {
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4791::item::list::CaldavItemList,
-//!     rfc4918::WebdavAuth,
+//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     rfc4791::item::list::caldav_item_list,
 //! };
 //! use url::Url;
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
 //! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let mut coroutine = CaldavItemList::new(
-//!     &base_url,
-//!     &auth,
-//!     "io-webdav",
-//!     "/dav/calendars/personal/",
-//!     "<C:comp-filter name=\"VEVENT\" />",
+//! let opts = Default::default();
+//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
+//!
+//! let calendar = "/dav/calendars/alice/work/";
+//! let coroutine = caldav_item_list(
+//!     IO, &base_url, None, "io-webdav", calendar, "VEVENT",
 //! );
-//! let mut arg = None;
-//!
-//! let ok = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(ok)) => break ok,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
-//!
-//! println!("{} items", ok.items.len());
+//! let list = client.run(coroutine).unwrap();
+//! println!("{} items", list.items.len());
+//! # }
+//! # #[cfg(not(feature = "std"))]
+//! # fn main() {}
 //! ```
 
 use alloc::{collections::BTreeSet, vec::Vec};
 
-use log::trace;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
+use secrecy::SecretString;
 use url::Url;
 
 use crate::{
-    coroutine::*,
     rfc4791::{
         calendar::calendar_query_body,
         item::{CaldavItemEntry, CaldavItemProps, ITEM_PROPS, item_from_response},
     },
     rfc4918::{
-        WebdavAuth,
-        report::WebdavReport,
+        report::webdav_report,
         send::WebdavSendError,
         typed::{WebdavMultistatusOf, WebdavUnreadableEntry},
     },
-    webdav_try,
 };
 
-/// Successful terminal output of [`CaldavItemList`].
+/// Successful terminal output of [`caldav_item_list`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CaldavItemListOk {
     /// The matching items.
@@ -88,72 +66,42 @@ pub struct CaldavItemListOk {
     pub unreadable: Vec<WebdavUnreadableEntry>,
 }
 
-/// Coroutine that lists items inside a calendar via REPORT `calendar-query`.
-#[derive(Debug)]
-pub struct CaldavItemList {
-    state: State,
-}
+/// Lists the items inside the calendar `calendar_path` with a REPORT
+/// `calendar-query`, `comp_filter` being the optional VCALENDAR child filter,
+/// an empty string listing every component type.
+pub async fn caldav_item_list<V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    calendar_path: &str,
+    comp_filter: &str,
+) -> Result<CaldavItemListOk, WebdavSendError> {
+    let body = calendar_query_body(ITEM_PROPS, comp_filter);
+    let multistatus: WebdavMultistatusOf<CaldavItemProps> =
+        webdav_report(io, base_url, http_auth, user_agent, calendar_path, 1, body).await?;
 
-impl CaldavItemList {
-    /// Builds a new `list-items` coroutine.
-    ///
-    /// `calendar_path` is the calendar collection path, `comp_filter` the
-    /// optional VCALENDAR child filter, an empty string listing every component
-    /// type.
-    pub fn new(
-        base_url: &Url,
-        auth: &WebdavAuth,
-        user_agent: &str,
-        calendar_path: &str,
-        comp_filter: &str,
-    ) -> Self {
-        let body = calendar_query_body(ITEM_PROPS, comp_filter);
-        let report = WebdavReport::new(base_url, auth, user_agent, calendar_path, 1, body);
-        Self {
-            state: State::WebdavReport(report),
-        }
-    }
-}
+    let truncated = multistatus
+        .responses
+        .iter()
+        .any(|entry| entry.status == Some(507));
 
-impl WebdavCoroutine for CaldavItemList {
-    type Yield = WebdavYield;
-    type Return = Result<CaldavItemListOk, WebdavSendError>;
+    let mut items = BTreeSet::new();
+    let mut unreadable = Vec::new();
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::WebdavReport(report) => {
-                let multistatus = webdav_try!(report, arg);
-
-                let truncated = multistatus
-                    .responses
-                    .iter()
-                    .any(|entry| entry.status == Some(507));
-
-                let mut items = BTreeSet::new();
-                let mut unreadable = Vec::new();
-
-                for response in multistatus.responses {
-                    match item_from_response(response) {
-                        Some(Ok(item)) => {
-                            items.insert(item);
-                        }
-                        Some(Err(entry)) => unreadable.push(entry),
-                        None => {}
-                    }
-                }
-
-                WebdavCoroutineState::Complete(Ok(CaldavItemListOk {
-                    items,
-                    truncated,
-                    unreadable,
-                }))
+    for response in multistatus.responses {
+        match item_from_response(response) {
+            Some(Ok(item)) => {
+                items.insert(item);
             }
+            Some(Err(entry)) => unreadable.push(entry),
+            None => {}
         }
     }
-}
 
-#[derive(Debug)]
-enum State {
-    WebdavReport(WebdavReport<WebdavMultistatusOf<CaldavItemProps>>),
+    Ok(CaldavItemListOk {
+        items,
+        truncated,
+        unreadable,
+    })
 }

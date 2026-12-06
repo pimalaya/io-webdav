@@ -7,33 +7,32 @@
 
 mod common;
 
-use std::{collections::BTreeSet, num::NonZeroU32};
+use std::{collections::BTreeSet, num::NonZeroU32, sync::OnceLock};
 
 use common::*;
 use io_webdav::{
     rfc4791::{
         calendar::{
             CALDAV, CALENDAR, CALENDAR_COLOR, CALENDAR_DESCRIPTION, CALENDAR_MULTIGET,
-            CALENDAR_QUERY, CaldavCalendar, calendar_multiget_body, list::CaldavCalendarList,
+            CALENDAR_QUERY, CaldavCalendar, calendar_multiget_body, list::caldav_calendar_list,
             mkcalendar_body, property_set,
         },
-        item::{create::CaldavItemCreate, list::CaldavItemList},
+        item::{create::caldav_item_create, list::caldav_item_list},
     },
     rfc4918::{
-        DAV, DISPLAYNAME, GETCTAG, GETETAG, RESOURCETYPE, WebdavAuth, WebdavPropValue,
-        WebdavProperty, mkcol_body, parse_multistatus, propfind_body, proppatch_body,
-        send::WebdavSendError,
+        DAV, DISPLAYNAME, GETCTAG, GETETAG, RESOURCETYPE, WebdavPropValue, WebdavProperty,
+        mkcol_body, parse_multistatus, propfind_body, proppatch_body, send::WebdavSendError,
     },
     rfc6352::{
         addressbook::{ADDRESSBOOK, ADDRESSBOOK_DESCRIPTION, addressbook_multiget_body},
-        card::list::{CarddavCardList, CarddavCardListOptions},
+        card::list::{CarddavCardListOptions, carddav_card_list},
         filter::{
             CarddavFilter, CarddavFilterTest, CarddavMatchType, CarddavParamCond,
             CarddavParamFilter, CarddavPropCond, CarddavPropFilter, CarddavTextMatch,
         },
     },
     rfc6578::sync_collection::{
-        WebdavSyncCollection, WebdavSyncCollectionError, sync_collection_body,
+        WebdavSyncCollectionError, sync_collection_body, webdav_sync_collection,
     },
     server::{
         body::{WebdavBodyParseError, WebdavPropSelection},
@@ -64,8 +63,11 @@ const CALENDAR_DATA: WebdavProperty = WebdavProperty {
     local: "calendar-data",
 };
 
-fn base() -> Url {
-    Url::parse("https://dav.example.org/").unwrap()
+/// The base URL the suite addresses, living as long as the coroutines
+/// borrowing it.
+fn base() -> &'static Url {
+    static BASE: OnceLock<Url> = OnceLock::new();
+    BASE.get_or_init(|| Url::parse("https://dav.example.org/").unwrap())
 }
 
 /// The body of an HTTP request a coroutine wrote.
@@ -261,8 +263,8 @@ fn a_client_card_filter_parses_back_whole() {
         limit: NonZeroU32::new(25),
     };
 
-    let mut list = CarddavCardList::new(&base(), &WebdavAuth::None, UA, "/book/", &opts);
-    let body = request_body(&expect_wants_write(&mut list, None));
+    let list = carddav_card_list(IO, base(), None, UA, "/book/", &opts);
+    let body = request_body(&request_bytes(list));
     let WebdavReportParams::AddressbookQuery(query) = parse_report(&body).unwrap() else {
         panic!("not an addressbook-query");
     };
@@ -281,8 +283,8 @@ fn a_client_calendar_query_parses_back_to_its_filter() {
         </C:param-filter></C:prop-filter>\
         <C:comp-filter name=\"VALARM\"><C:is-not-defined/></C:comp-filter>\
         </C:comp-filter>";
-    let mut list = CaldavItemList::new(&base(), &WebdavAuth::None, UA, "/cal/", comp_filter);
-    let body = request_body(&expect_wants_write(&mut list, None));
+    let list = caldav_item_list(IO, base(), None, UA, "/cal/", comp_filter);
+    let body = request_body(&request_bytes(list));
     let WebdavReportParams::CalendarQuery(query) = parse_report(&body).unwrap() else {
         panic!("not a calendar-query");
     };
@@ -414,13 +416,12 @@ fn calendar_listing(selection: &WebdavPropSelection) -> WebdavMultistatusBody {
 
 #[test]
 fn a_calendar_listing_round_trips_through_the_client() {
-    let mut list = CaldavCalendarList::new(&base(), &WebdavAuth::None, UA, "/dav/calendars/");
-    let request = expect_wants_write(&mut list, None);
+    let list = || caldav_calendar_list(IO, base(), None, UA, "/dav/calendars/");
+    let request = request_bytes(list());
     let selection = parse_propfind(&request_body(&request)).unwrap();
 
     let reply = calendar_listing(&selection).to_xml();
-    expect_wants_read(&mut list);
-    let calendars = expect_complete(&mut list, &multistatus_response(&reply)).unwrap();
+    let calendars = exchange(list(), &multistatus_response(&reply)).1.unwrap();
 
     let calendar = calendars.into_iter().next().unwrap();
     assert_eq!(calendar.id, "Réunion & co");
@@ -586,8 +587,8 @@ fn every_property_value_reads_back_through_the_scanner() {
 
 #[test]
 fn a_calendar_query_answer_round_trips_through_the_client() {
-    let mut list = CaldavItemList::new(&base(), &WebdavAuth::None, UA, "/cal/", "");
-    let request = expect_wants_write(&mut list, None);
+    let list = || caldav_item_list(IO, base(), None, UA, "/cal/", "");
+    let request = request_bytes(list());
     let WebdavReportParams::CalendarQuery(query) = parse_report(&request_body(&request)).unwrap()
     else {
         panic!("not a calendar-query");
@@ -609,8 +610,9 @@ fn a_calendar_query_answer_round_trips_through_the_client() {
         ..Default::default()
     };
 
-    expect_wants_read(&mut list);
-    let ok = expect_complete(&mut list, &multistatus_response(&reply.to_xml())).unwrap();
+    let ok = exchange(list(), &multistatus_response(&reply.to_xml()))
+        .1
+        .unwrap();
     let entry = ok.items.into_iter().next().unwrap();
     assert_eq!(entry.id, "event 1.ics");
     assert_eq!(entry.etag.as_deref(), Some("e1"));
@@ -619,16 +621,19 @@ fn a_calendar_query_answer_round_trips_through_the_client() {
 
 #[test]
 fn a_sync_answer_round_trips_through_the_client() {
-    let mut sync = WebdavSyncCollection::new(
-        &base(),
-        &WebdavAuth::None,
-        UA,
-        "/book/",
-        Some("tok-1"),
-        &[GETETAG],
-        Default::default(),
-    );
-    let request = expect_wants_write(&mut sync, None);
+    let sync = || {
+        webdav_sync_collection(
+            IO,
+            base(),
+            None,
+            UA,
+            "/book/",
+            Some("tok-1"),
+            &[GETETAG],
+            Default::default(),
+        )
+    };
+    let request = request_bytes(sync());
     let WebdavReportParams::SyncCollection(params) = parse_report(&request_body(&request)).unwrap()
     else {
         panic!("not a sync-collection");
@@ -651,8 +656,9 @@ fn a_sync_answer_round_trips_through_the_client() {
         ..Default::default()
     };
 
-    expect_wants_read(&mut sync);
-    let delta = expect_complete(&mut sync, &multistatus_response(&reply.to_xml())).unwrap();
+    let delta = exchange(sync(), &multistatus_response(&reply.to_xml()))
+        .1
+        .unwrap();
     assert_eq!(delta.changed.len(), 1);
     assert_eq!(delta.changed[0].href, "/book/a.vcf");
     assert_eq!(delta.changed[0].etag.as_deref(), Some("e2"));
@@ -663,9 +669,10 @@ fn a_sync_answer_round_trips_through_the_client() {
 
 #[test]
 fn error_bodies_read_back_as_the_client_preconditions() {
-    let mut sync = WebdavSyncCollection::new(
-        &base(),
-        &WebdavAuth::None,
+    let sync = webdav_sync_collection(
+        IO,
+        base(),
+        None,
         UA,
         "/book/",
         Some("stale"),
@@ -673,15 +680,16 @@ fn error_bodies_read_back_as_the_client_preconditions() {
         Default::default(),
     );
     let body = WebdavPrecondition::ValidSyncToken.error_body();
-    let (_, ret) = expect_exchange(&mut sync, &http_response("403 Forbidden", &[], &body));
+    let (_, ret) = exchange(sync, &http_response("403 Forbidden", &[], &body));
     assert!(matches!(
         ret.unwrap_err(),
         WebdavSyncCollectionError::InvalidSyncToken
     ));
 
-    let mut create = CaldavItemCreate::new(
-        &base(),
-        &WebdavAuth::None,
+    let create = caldav_item_create(
+        IO,
+        base(),
+        None,
         UA,
         "/cal/",
         "event.ics",
@@ -689,7 +697,7 @@ fn error_bodies_read_back_as_the_client_preconditions() {
     );
     let body = WebdavPrecondition::CalendarNoUidConflict("/cal/other.ics".into()).error_body();
     assert!(body.contains("<C:no-uid-conflict><D:href>/cal/other.ics</D:href>"));
-    let (_, ret) = expect_exchange(&mut create, &http_response("409 Conflict", &[], &body));
+    let (_, ret) = exchange(create, &http_response("409 Conflict", &[], &body));
     assert!(matches!(
         ret.unwrap_err(),
         WebdavSendError::DuplicateUid { status: 409, .. }

@@ -3,74 +3,60 @@
 //! `current-user-principal` discovery (RFC 5397).
 //!
 //! Runs a `PROPFIND` for `<DAV:current-user-principal>` against the base URL
-//! and surfaces the discovered principal URL.
+//! and returns the discovered principal URL, resolved against the URL the
+//! request ended at.
 //!
 //! That URL must point at a DAV resource, the server root or the DAV context
-//! path such as `/dav/`, and a server redirecting to its actual DAV root
-//! yields [`WantsRedirect`].
+//! path such as `/dav/`. A server redirecting to its actual DAV root fails the
+//! coroutine with [`UnexpectedRedirect`], naming the target, unless its host
+//! decides to follow ([`webdav_follow_redirects`]): the principal then
+//! resolves against the target, whatever its origin, and
+//! [`WebdavFollowRedirectsOk::url`] tells where the discovery ended.
 //!
-//! [`WantsRedirect`]: crate::rfc4918::coroutine::WebdavRedirectYield::WantsRedirect
+//! [`UnexpectedRedirect`]: crate::rfc4918::follow_redirects::WebdavFollowRedirectsError::UnexpectedRedirect
+//! [`webdav_follow_redirects`]: crate::rfc4918::follow_redirects::webdav_follow_redirects
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "std")]
+//! # fn main() {
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState},
-//!     rfc4918::{WebdavAuth, coroutine::WebdavRedirectYield},
-//!     rfc5397::current_user_principal::WebdavCurrentUserPrincipal,
+//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     rfc5397::current_user_principal::webdav_current_user_principal,
 //! };
 //! use url::Url;
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
 //! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let mut coroutine = WebdavCurrentUserPrincipal::new(&base_url, &auth, "io-webdav");
-//! let mut arg = None;
+//! let opts = Default::default();
+//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
 //!
-//! let principal = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavRedirectYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavRedirectYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavRedirectYield::WantsRedirect { url, .. }) => {
-//!             todo!("reconnect to {url}");
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(principal)) => break principal,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
+//! let discovery = webdav_current_user_principal(
+//!     IO, &base_url, None, "io-webdav",
+//! );
+//! let principal = client.run(discovery).unwrap().body;
 //!
 //! println!("{principal:?}");
+//! # }
+//! # #[cfg(not(feature = "std"))]
+//! # fn main() {}
 //! ```
 
 use alloc::string::String;
 
-use log::trace;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::{HttpRedirectDecide, HttpSend};
+use secrecy::SecretString;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    rfc4918::{
-        DAV, WebdavAuth, WebdavProperty,
-        coroutine::WebdavRedirectYield,
-        follow_redirects::{WebdavFollowRedirects, WebdavFollowRedirectsError},
-        parse_multistatus, propfind_body,
-        request::WebdavRequest,
-        resolve_href,
+use crate::rfc4918::{
+    DAV, WebdavProperty,
+    follow_redirects::{
+        WebdavFollowRedirectsError, WebdavFollowRedirectsOk, webdav_follow_redirects,
     },
-    webdav_try,
+    parse_multistatus, propfind_body,
+    request::WebdavRequest,
+    resolve_href,
 };
 
 /// `DAV:current-user-principal` property (RFC 5397 §3).
@@ -79,56 +65,38 @@ pub const CURRENT_USER_PRINCIPAL: WebdavProperty = WebdavProperty {
     local: "current-user-principal",
 };
 
-/// I/O-free coroutine that discovers the current user principal URL. Yields
-/// [`None`] when the server returned an empty multistatus.
-#[derive(Debug)]
-pub struct WebdavCurrentUserPrincipal {
-    base_url: Url,
-    state: State,
-}
+/// Discovers the current user principal URL from `base_url`'s own path.
+///
+/// The body of the output is the principal, resolved against the URL the
+/// request ended at, or [`None`] when the server returned an empty
+/// multistatus.
+pub async fn webdav_current_user_principal<V>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+) -> Result<WebdavFollowRedirectsOk<Option<Url>>, WebdavFollowRedirectsError>
+where
+    V: Yields<HttpSend> + Yields<HttpRedirectDecide>,
+{
+    let request = WebdavRequest::propfind(base_url, http_auth, user_agent, "")
+        .depth(0)
+        .content_type_xml()
+        .body(propfind_body(&[CURRENT_USER_PRINCIPAL]));
 
-impl WebdavCurrentUserPrincipal {
-    /// Builds a new `current-user-principal` coroutine targeting `base_url`'s
-    /// own path.
-    pub fn new(base_url: &Url, auth: &WebdavAuth, user_agent: &str) -> Self {
-        let request = WebdavRequest::propfind(base_url, auth, user_agent, "")
-            .depth(0)
-            .content_type_xml()
-            .body(propfind_body(&[CURRENT_USER_PRINCIPAL]));
+    let ok = webdav_follow_redirects(io, request).await?;
+    let xml = String::from_utf8_lossy(&ok.body);
+    let multistatus = parse_multistatus(&xml)?;
 
-        Self {
-            base_url: base_url.clone(),
-            state: State::Send(WebdavFollowRedirects::new(request)),
-        }
-    }
-}
+    let body = multistatus
+        .responses
+        .iter()
+        .find_map(|entry| entry.text(CURRENT_USER_PRINCIPAL))
+        .and_then(|href| resolve_href(&ok.url, href));
 
-impl WebdavCoroutine for WebdavCurrentUserPrincipal {
-    type Yield = WebdavRedirectYield;
-    type Return = Result<Option<Url>, WebdavFollowRedirectsError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::Send(send) => {
-                let ok = webdav_try!(send, arg);
-                let xml = String::from_utf8_lossy(&ok.body);
-                let multistatus = match parse_multistatus(&xml) {
-                    Ok(multistatus) => multistatus,
-                    Err(err) => return WebdavCoroutineState::Complete(Err(err.into())),
-                };
-                let url = multistatus
-                    .responses
-                    .iter()
-                    .find_map(|entry| entry.text(CURRENT_USER_PRINCIPAL))
-                    .and_then(|href| resolve_href(&self.base_url, href));
-                WebdavCoroutineState::Complete(Ok(url))
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    Send(WebdavFollowRedirects),
+    Ok(WebdavFollowRedirectsOk {
+        url: ok.url,
+        response: ok.response,
+        body,
+    })
 }

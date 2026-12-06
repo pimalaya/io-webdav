@@ -5,79 +5,60 @@
 //!
 //! Enumerates the full item spine (id plus ETag) without downloading any
 //! iCalendar body; bodies are then batch-fetched with
-//! [`CaldavItemMultiget`](crate::rfc4791::item::multiget::CaldavItemMultiget).
+//! [`caldav_item_multiget`].
 //!
 //! A 507 row flags the listing truncated, so a partial spine is never taken
 //! for the whole calendar.
 //!
+//! [`caldav_item_multiget`]: crate::rfc4791::item::multiget::caldav_item_multiget
+//!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "std")]
+//! # fn main() {
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4791::item::enumerate::CaldavItemEnum,
-//!     rfc4918::WebdavAuth,
+//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     rfc4791::item::enumerate::caldav_item_enum,
 //! };
 //! use url::Url;
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
 //! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let mut coroutine = CaldavItemEnum::new(
-//!     &base_url,
-//!     &auth,
-//!     "io-webdav",
-//!     "/dav/calendars/personal/",
-//!     "<C:comp-filter name=\"VEVENT\" />",
+//! let opts = Default::default();
+//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
+//!
+//! let calendar = "/dav/calendars/alice/work/";
+//! let coroutine = caldav_item_enum(
+//!     IO, &base_url, None, "io-webdav", calendar, "VEVENT",
 //! );
-//! let mut arg = None;
-//!
-//! let refs = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(refs)) => break refs,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
-//!
-//! println!("{} items", refs.refs.len());
+//! let refs = client.run(coroutine).unwrap();
+//! println!("{} items, truncated: {}", refs.refs.len(), refs.truncated);
+//! # }
+//! # #[cfg(not(feature = "std"))]
+//! # fn main() {}
 //! ```
 
 use alloc::collections::BTreeSet;
 
-use log::trace;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
+use secrecy::SecretString;
 use url::Url;
 
 use crate::{
-    coroutine::*,
     rfc4791::{calendar::calendar_query_body, item::CaldavItemRef},
     rfc4918::{
-        GETETAG, WebdavAuth, WebdavEtagProps, WebdavProperty,
-        report::WebdavReport,
+        GETETAG, WebdavEtagProps, WebdavProperty,
+        report::webdav_report,
         send::WebdavSendError,
         typed::{WebdavMultistatusOf, WebdavResponseOf},
         unquoted_etag,
     },
-    webdav_try,
 };
 
 const ENUM_PROPS: &[WebdavProperty] = &[GETETAG];
 
-/// Successful terminal output of [`CaldavItemEnum`].
+/// Successful terminal output of [`caldav_item_enum`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CaldavItemEnumOk {
     /// The enumerated item references (id plus ETag, no body).
@@ -92,64 +73,42 @@ pub struct CaldavItemEnumOk {
     pub truncated: bool,
 }
 
-/// Coroutine that enumerates item references (id plus ETag, no body) inside a
-/// calendar via REPORT `calendar-query`.
-#[derive(Debug)]
-pub struct CaldavItemEnum {
-    state: State,
+/// Enumerates the item references (id plus ETag, no body) inside the
+/// calendar `calendar_path` with a REPORT `calendar-query`, `comp_filter`
+/// being the optional VCALENDAR child filter, an empty string enumerating
+/// every component type.
+pub async fn caldav_item_enum<V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    calendar_path: &str,
+    comp_filter: &str,
+) -> Result<CaldavItemEnumOk, WebdavSendError> {
+    let body = calendar_query_body(ENUM_PROPS, comp_filter);
+    let multistatus: WebdavMultistatusOf<WebdavEtagProps> =
+        webdav_report(io, base_url, http_auth, user_agent, calendar_path, 1, body).await?;
+
+    let truncated = multistatus
+        .responses
+        .iter()
+        .any(|entry| entry.status == Some(507));
+
+    let refs = multistatus
+        .responses
+        .into_iter()
+        .filter_map(from_response)
+        .collect();
+
+    Ok(CaldavItemEnumOk { refs, truncated })
 }
 
-impl CaldavItemEnum {
-    /// Builds a new `enum-items` coroutine.
-    ///
-    /// `calendar_path` is the calendar collection path, `comp_filter` the
-    /// optional VCALENDAR child filter, an empty string enumerating every
-    /// component type.
-    pub fn new(
-        base_url: &Url,
-        auth: &WebdavAuth,
-        user_agent: &str,
-        calendar_path: &str,
-        comp_filter: &str,
-    ) -> Self {
-        let body = calendar_query_body(ENUM_PROPS, comp_filter);
-        let report = WebdavReport::new(base_url, auth, user_agent, calendar_path, 1, body);
-        Self {
-            state: State::WebdavReport(report),
-        }
-    }
-}
-
-impl WebdavCoroutine for CaldavItemEnum {
-    type Yield = WebdavYield;
-    type Return = Result<CaldavItemEnumOk, WebdavSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::WebdavReport(report) => {
-                let multistatus = webdav_try!(report, arg);
-
-                let truncated = multistatus
-                    .responses
-                    .iter()
-                    .any(|entry| entry.status == Some(507));
-                let refs = multistatus
-                    .responses
-                    .into_iter()
-                    .filter_map(from_response)
-                    .collect();
-
-                WebdavCoroutineState::Complete(Ok(CaldavItemEnumOk { refs, truncated }))
-            }
-        }
-    }
-}
-
+/// The item a response names, `None` for a response naming no item.
+///
+/// An item href never ends in a slash, but some servers (iCloud) echo the
+/// calendar itself, which would otherwise enter the spine as a bogus item
+/// named after the collection.
 fn from_response(response: WebdavResponseOf<WebdavEtagProps>) -> Option<CaldavItemRef> {
-    // NOTE: an item href never ends in a slash, but some servers (iCloud) echo
-    // the calendar itself, which would otherwise enter the spine as a bogus
-    // item named after the collection.
     if response.href.ends_with('/') {
         return None;
     }
@@ -164,9 +123,4 @@ fn from_response(response: WebdavResponseOf<WebdavEtagProps>) -> Option<CaldavIt
         href: response.href,
         etag: unquoted_etag(response.props.getetag),
     })
-}
-
-#[derive(Debug)]
-enum State {
-    WebdavReport(WebdavReport<WebdavMultistatusOf<WebdavEtagProps>>),
 }

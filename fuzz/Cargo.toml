@@ -8,7 +8,7 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
-io-webdav = { path = "..", default-features = false, features = ["client", "server"] }
+io-webdav = { path = "..", default-features = false, features = ["server"] }
 libfuzzer-sys = "0.4"
 
 [[bin]]
