@@ -34,7 +34,7 @@ change: coroutine-v2
 - [ ] Owner (family-wide): personal data at trace level. The multistatus a `PROPFIND`, a `PROPPATCH` or a `REPORT` answers is traced whole (src/rfc4918/propfind.rs, proppatch.rs, report.rs), the calendar and address data a `REPORT` returns included, while request bodies are never logged; the docs now say both, the traces are unchanged until the owner rules for the family
 - [ ] Owner: accept `http_auth() -> Option<&SecretString>` against the ruling's `&SecretString`, WebDAV having unauthenticated servers (the trait docs of `WebdavClient::http_auth` say why)
 - [ ] Coverage, not measured in this round: the packaging Coverage requirement no longer holds a line target (delta); the `Debug` arms of `WebdavSendError`, `WebdavFollowRedirectsError` and `WebdavClientError` without a URL, and the `Transport` arm of `WebdavClientStd::run`, are not run (and master's own gaps in rfc4791/item.rs and rfc6578/sync_collection.rs remain)
-- [ ] Fold the delta into spec/ (coroutines, client, discovery, packaging, webdav-core), log, archive (controller)
+- [x] Fold the delta into spec/ (coroutines, client, discovery, packaging, webdav-core), log, archive (controller)
 - [ ] Consumers (proposal): neverest, cardamum, calendula, unfog, carillon, the Android app
 
 ## Tests of master not kept under their name

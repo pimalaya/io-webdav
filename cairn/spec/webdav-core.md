@@ -174,7 +174,10 @@ A request whose header value carries a control character, a byte below 0x20 or 0
 - THEN the coroutine fails naming If-Match and no byte is written
 
 ### Requirement: Unexpected redirect
-A send that follows no redirect SHALL fail on a 3xx with an error carrying the resolved target URL, whether the connection can be kept alive and whether the target is same-origin, so the caller can reconnect there.
+A send that follows no redirect SHALL fail on a redirect (a 301, 302, 303, 307 or 308 whose `Location` resolves) with an error carrying the resolved target URL, so the caller can retry there; any other 3xx SHALL fail with the status error.
 
 ### Requirement: Authentication
-The crate SHALL support no authentication, HTTP Basic (RFC 7617) and HTTP Bearer (RFC 6750), reusing the io-http credential types. Coroutines SHALL never observe the credential directly, only the pre-formatted header value.
+The crate SHALL take the credential as the whole `Authorization` header value, a `SecretString`, or none to send no `Authorization`: io-http's `HttpAuthBasic` (RFC 7617) and `HttpAuthBearer` (RFC 6750) build it. Coroutines SHALL never observe the credential otherwise than as that header value.
+
+### Requirement: No request body in the logs
+A request body SHALL never be logged, at any level. A response body is traced whole at trace level: the multistatus a `PROPFIND`, a `PROPPATCH` or a `REPORT` answers, the calendar and address data a `REPORT` returns included. The crate docs SHALL say both.
