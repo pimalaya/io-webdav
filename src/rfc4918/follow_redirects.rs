@@ -8,14 +8,13 @@
 //! [`webdav_follow_redirects`] sends the request and, on a redirect, asks
 //! io-http's [`HttpRedirectDecide`] through [`http_redirect_follow`],
 //! proposing [`HttpRedirectDecision::Stop`] whatever the target's origin: the
-//! crate's rule, kept from before io-free, is that the caller alone decides
-//! to follow a discovery redirect. A host leaving the request to io-http's
-//! layer gets that proposal, and the coroutine fails with
-//! [`WebdavFollowRedirectsError::UnexpectedRedirect`], naming the target; a
-//! host answering the request itself may decide to follow, the credential
-//! going along only on [`HttpRedirectDecision::FollowWithAuth`], and the
-//! coroutine then follows [`WEBDAV_DISCOVERY_MAX_REDIRECTS`] redirects at
-//! most.
+//! caller alone decides to follow a discovery redirect. A host leaving the
+//! request to io-http's layer gets that proposal, and the coroutine fails
+//! with [`WebdavFollowRedirectsError::UnexpectedRedirect`], naming the
+//! target; a host answering the request itself may decide to follow, the
+//! credential going along only on [`HttpRedirectDecision::FollowWithAuth`],
+//! and the coroutine then follows [`WEBDAV_DISCOVERY_MAX_REDIRECTS`]
+//! redirects at most.
 //!
 //! io-http asks the host only for a request of a safe method (`GET`, `HEAD`,
 //! `OPTIONS`, `TRACE`, `PROPFIND`, `REPORT`), never replaying a request
@@ -74,7 +73,6 @@ use io_http::{
     rfc9110::{request::HttpRequest, response::HttpResponse, send::HttpRedirect},
 };
 use log::{debug, trace};
-use thiserror::Error;
 use url::Url;
 
 use crate::rfc4918::{
@@ -117,11 +115,9 @@ impl<T: fmt::Debug> fmt::Debug for WebdavFollowRedirectsOk<T> {
 ///
 /// Its [`Debug`](fmt::Debug) shows the URL of an unexpected redirect as its
 /// [`Display`](fmt::Display) does, through io-http's [`HttpUrlLog`].
-#[derive(Error)]
 pub enum WebdavFollowRedirectsError {
     /// The server returned a non-2xx, non-redirect HTTP status. The body is
     /// kept verbatim but renders as a summary.
-    #[error("WebDAV server returned HTTP {status}{}", summarized(body))]
     HttpStatus {
         /// The non-2xx status the server answered with.
         status: u16,
@@ -132,18 +128,14 @@ pub enum WebdavFollowRedirectsError {
     /// decided to stop (the default), the request was of no safe method, or
     /// past [`WEBDAV_DISCOVERY_MAX_REDIRECTS`]. This URL is the redirect
     /// target, for the caller to retry there.
-    #[error("WebDAV server returned unexpected redirect to {}", HttpUrlLog(.0.as_str()))]
     UnexpectedRedirect(Url),
     /// The value of the named request header carries a control character,
     /// which could end its line; nothing was sent.
-    #[error("WebDAV request header {0} carries a control character")]
     InvalidHeader(String),
     /// The multistatus body could not be parsed.
-    #[error(transparent)]
-    Multistatus(#[from] WebdavMultistatusParseError),
+    Multistatus(WebdavMultistatusParseError),
     /// The HTTP exchange failed.
-    #[error("WebDAV send failed: {0}")]
-    Send(#[from] HttpSendError),
+    Send(HttpSendError),
 }
 
 impl fmt::Debug for WebdavFollowRedirectsError {
@@ -158,6 +150,51 @@ impl fmt::Debug for WebdavFollowRedirectsError {
             Self::Multistatus(err) => f.debug_tuple("Multistatus").field(err).finish(),
             Self::Send(err) => f.debug_tuple("Send").field(err).finish(),
         }
+    }
+}
+
+impl fmt::Display for WebdavFollowRedirectsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HttpStatus { status, body } => {
+                let body = summarized(body);
+                write!(f, "WebDAV server returned HTTP {status}{body}")
+            }
+            Self::UnexpectedRedirect(url) => {
+                let url = HttpUrlLog(url.as_str());
+                write!(f, "WebDAV server returned unexpected redirect to {url}")
+            }
+            Self::InvalidHeader(name) => {
+                write!(
+                    f,
+                    "WebDAV request header {name} carries a control character"
+                )
+            }
+            Self::Multistatus(err) => fmt::Display::fmt(err, f),
+            Self::Send(_) => f.write_str("WebDAV send failed"),
+        }
+    }
+}
+
+impl core::error::Error for WebdavFollowRedirectsError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Multistatus(err) => core::error::Error::source(err),
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<WebdavMultistatusParseError> for WebdavFollowRedirectsError {
+    fn from(err: WebdavMultistatusParseError) -> Self {
+        Self::Multistatus(err)
+    }
+}
+
+impl From<HttpSendError> for WebdavFollowRedirectsError {
+    fn from(err: HttpSendError) -> Self {
+        Self::Send(err)
     }
 }
 

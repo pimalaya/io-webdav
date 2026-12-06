@@ -117,4 +117,14 @@ A discovery method (principal, calendar home set, address book home set) whose r
 The client error SHALL give the `HttpSendError` an exchange failed with, found through its source chain with io-http's public walk, whatever the method, and nothing for a failure of WebDAV's own or for a request refused before any byte of it was sent.
 
 ### Requirement: URLs printed redacted
-Every URL an error, a `Debug` or a log line prints SHALL go through io-http's `HttpUrlLog`, and the credential SHALL never be printed.
+Every URL an error prints, in its message or its `Debug`, every URL the `Debug` of `WebdavContext` or `WebdavClientStd` prints, and every URL a log line prints, an href a server answered included, SHALL go through io-http's `HttpUrlLog`, and the credential SHALL never be printed. The errors of the vocabulary built without the `client` feature, which brings io-http, show an href as it came. A response body traced whole (No request body in the logs, webdav-core) shows as the server sent it.
+
+#### Scenario: A member failure on an absolute href
+- GIVEN a `DELETE` answered 207 naming a failed member by an absolute href carrying a userinfo and a query value
+- WHEN the error is printed or debugged
+- THEN the href shows as `HttpUrlLog` does, the userinfo marked and the query value redacted
+
+#### Scenario: A listing skipping a collection
+- GIVEN a calendar listing whose answer names a collection that is no calendar by an absolute href carrying a userinfo and a query value
+- WHEN the listing traces the skipped response
+- THEN the trace line shows the href as `HttpUrlLog` does

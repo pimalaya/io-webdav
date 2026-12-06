@@ -65,7 +65,6 @@ use serde::{
     Deserialize, Deserializer,
     de::{IgnoredAny, MapAccess, Visitor},
 };
-use thiserror::Error;
 use url::Url;
 
 use crate::rfc4918::xml::{XmlEvent, XmlScanner, attr, decode_attr, decode_text, same_name};
@@ -153,7 +152,11 @@ impl fmt::Display for WebdavPropFailure {
 
 /// A member a `DELETE`, `COPY` or `MOVE` failed on, named by a row of the
 /// 207 answering it (RFC 4918 §9.6.1, §9.8.5, §9.9.4).
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+///
+/// Its [`Display`](fmt::Display) and its [`Debug`](fmt::Debug) show the href
+/// through io-http's `HttpUrlLog` under the `client` feature: its userinfo
+/// marked, its query values redacted, no fragment.
+#[derive(Clone, Default, Eq, PartialEq)]
 pub struct WebdavMemberFailure {
     /// The `<href>` of the member, as returned by the server.
     pub href: String,
@@ -163,11 +166,37 @@ pub struct WebdavMemberFailure {
 
 impl fmt::Display for WebdavMemberFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let href = href_log(&self.href);
+
         match self.status {
-            Some(status) => write!(f, "{} ({status})", self.href),
-            None => f.write_str(&self.href),
+            Some(status) => write!(f, "{href} ({status})"),
+            None => write!(f, "{href}"),
         }
     }
+}
+
+impl fmt::Debug for WebdavMemberFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebdavMemberFailure")
+            .field("href", &href_log(&self.href))
+            .field("status", &self.status)
+            .finish()
+    }
+}
+
+/// Shows an `href` a server answered through io-http's
+/// [`HttpUrlLog`](io_http::rfc3986::redact::HttpUrlLog): its userinfo
+/// marked, its query values redacted, no fragment.
+#[cfg(feature = "client")]
+pub(crate) fn href_log(href: &str) -> impl fmt::Display + fmt::Debug + '_ {
+    io_http::rfc3986::redact::HttpUrlLog(href)
+}
+
+/// Shows an `href` a server answered as it came: without the `client`
+/// feature, io-http is not in the build.
+#[cfg(not(feature = "client"))]
+pub(crate) fn href_log(href: &str) -> impl fmt::Display + fmt::Debug + '_ {
+    href
 }
 
 impl WebdavResponseEntry {
@@ -367,12 +396,23 @@ fn check_segments(id: &str, path: &str) -> Result<(), WebdavIdError> {
 /// An empty id, or one holding an empty, `.` or `..` segment, would address
 /// the server root, the home set or a parent of either. Segments are split on
 /// `/` and `\` and compared percent-decoded, as URL parsers and servers do.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
-#[error("WebDAV id {0:?} is empty or holds an empty, . or .. segment")]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WebdavIdError(
     /// The id as the caller gave it.
     pub String,
 );
+
+impl fmt::Display for WebdavIdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let id = &self.0;
+        write!(
+            f,
+            "WebDAV id {id:?} is empty or holds an empty, . or .. segment"
+        )
+    }
+}
+
+impl core::error::Error for WebdavIdError {}
 
 /// Returns the path of `href`, an absolute URL or a reference, without its
 /// query or fragment.
@@ -734,20 +774,19 @@ pub fn report_query_body(
 pub const MULTISTATUS_MAX_DEPTH: usize = 64;
 
 /// Failure causes while parsing a multistatus body.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
+///
+/// Its [`Display`](fmt::Display) and its [`Debug`](fmt::Debug) show the href
+/// of [`InvalidProps`](Self::InvalidProps) as [`WebdavMemberFailure`] does.
+#[derive(Clone, Eq, PartialEq)]
 pub enum WebdavMultistatusParseError {
     /// The body nests elements deeper than the given depth.
-    #[error("WebDAV multistatus nests elements deeper than {0}")]
     TooDeep(usize),
     /// The body is rooted at the given element, not at `multistatus`.
-    #[error("WebDAV multistatus body is rooted at {0}")]
     UnexpectedRoot(String),
     /// The body is not one whole `multistatus` document: cut, malformed or
     /// carrying on past its root, after the given count of responses.
-    #[error("WebDAV multistatus body is incomplete after {0} responses")]
     Incomplete(usize),
     /// The properties of a response do not fit the requested type.
-    #[error("WebDAV multistatus response {href} has unreadable properties: {reason}")]
     InvalidProps {
         /// The href of the response.
         href: String,
@@ -755,6 +794,49 @@ pub enum WebdavMultistatusParseError {
         reason: String,
     },
 }
+
+impl fmt::Debug for WebdavMultistatusParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooDeep(depth) => f.debug_tuple("TooDeep").field(depth).finish(),
+            Self::UnexpectedRoot(root) => f.debug_tuple("UnexpectedRoot").field(root).finish(),
+            Self::Incomplete(count) => f.debug_tuple("Incomplete").field(count).finish(),
+            Self::InvalidProps { href, reason } => f
+                .debug_struct("InvalidProps")
+                .field("href", &href_log(href))
+                .field("reason", reason)
+                .finish(),
+        }
+    }
+}
+
+impl fmt::Display for WebdavMultistatusParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooDeep(depth) => {
+                write!(f, "WebDAV multistatus nests elements deeper than {depth}")
+            }
+            Self::UnexpectedRoot(root) => {
+                write!(f, "WebDAV multistatus body is rooted at {root}")
+            }
+            Self::Incomplete(count) => {
+                write!(
+                    f,
+                    "WebDAV multistatus body is incomplete after {count} responses"
+                )
+            }
+            Self::InvalidProps { href, reason } => {
+                let href = href_log(href);
+                write!(
+                    f,
+                    "WebDAV multistatus response {href} has unreadable properties: {reason}"
+                )
+            }
+        }
+    }
+}
+
+impl core::error::Error for WebdavMultistatusParseError {}
 
 /// A representation [`webdav_propfind`](propfind::webdav_propfind) and
 /// [`webdav_report`](report::webdav_report) parse a multistatus body into.

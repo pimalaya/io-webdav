@@ -13,7 +13,9 @@ Everything below documents only what differs from the Pimalaya standards.
 
 ## Coverage
 
-The offline test suites (tests/rfc4918, rfc4791, rfc5397, rfc6352, rfc6578, client) resume every coroutine and client method against scripted HTTP responses and reach 100% line coverage. Coverage is measured with cargo-tarpaulin (LLVM engine), locally and in CI.
+The offline test suites (tests/rfc4918, rfc4791, rfc5397, rfc6352, rfc6578, client, logs) resume every coroutine and client method against scripted HTTP responses, every behaviour the spec states pinned by a test. Coverage is measured with cargo-tarpaulin (LLVM engine), locally and in CI; no line target is held.
+
+The scripted hosts every HTTP crate of the family shares (`script`, `Run`, `send`, `ok`, `send_with`, `fail`, `decide`) live in tests/common/script.rs rather than src/script.rs: the suites driving them are integration tests, which cannot reach a `#[cfg(test)]` module of the library. Each test binary compiles tests/common on its own and uses a part of it, hence its `#![allow(dead_code)]`.
 
 ## Live provider tests
 

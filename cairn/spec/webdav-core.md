@@ -181,3 +181,11 @@ The crate SHALL take the credential as the whole `Authorization` header value, a
 
 ### Requirement: No request body in the logs
 A request body SHALL never be logged, at any level. A response body is traced whole at trace level: the multistatus a `PROPFIND`, a `PROPPATCH` or a `REPORT` answers, the calendar and address data a `REPORT` returns included. The crate docs SHALL say both.
+
+### Requirement: An error message says its own level once
+Every error SHALL be written by hand, with its own `Display` and `Error`, and no derive crate. A `Display` SHALL never print the error it wraps, which `source()` alone returns, so that a chain walked through `source()` says each level once; a variant holding only a cause opaque to the caller (a status and its summarised body) MAY print it. A transparent variant (the `Multistatus` variants of `WebdavSendError` and `WebdavFollowRedirectsError`, the `Send` variant of `WebdavSyncCollectionError`, and the variants of `WebdavClientError` wrapping another error) SHALL show its inner error's message and hand on its inner error's source.
+
+#### Scenario: A connection that could not open
+- GIVEN a host failing a request with io-http's `HttpSendError::Connect`
+- WHEN the client error of that request is walked through `source()`
+- THEN it reads "WebDAV send failed", then "HTTP send failed: cannot connect", then the network error, no level repeating another

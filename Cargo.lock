@@ -491,12 +491,12 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#c7f65be2c96c041ee1c21abc1d7754c21e031704"
+source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#45a7cce00721c6bb0670a8a009aa20c6e9727c3c"
 
 [[package]]
 name = "io-http"
 version = "0.9.0"
-source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#a9cc39d66fa493e0f186230cd99cdd131e3ec937"
+source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#8e838502cfb11f3682e4382dff0bb7bf18f52e44"
 dependencies = [
  "base64-codec",
  "httparse",
@@ -504,14 +504,13 @@ dependencies = [
  "log",
  "pimalaya-stream",
  "secrecy",
- "thiserror",
  "url",
 ]
 
 [[package]]
 name = "io-oauth"
 version = "0.8.0"
-source = "git+https://github.com/pimalaya/io-oauth?branch=coroutine-v2#2d8079a42ceb4f8c188473c51495ea7fbf8333d6"
+source = "git+https://github.com/pimalaya/io-oauth?branch=coroutine-v2#12395f0f0064f233c87ff5b6a07ba79972ca2108"
 dependencies = [
  "base64-codec",
  "getrandom 0.4.3",
@@ -525,20 +524,18 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2",
- "thiserror",
  "url",
 ]
 
 [[package]]
 name = "io-proxy"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08d43e8139aa88f8248928a607a60767b93fc4bebf1e1d36ce761554b7397b3c"
+source = "git+https://github.com/pimalaya/io-proxy?branch=coroutine-v2#c30ace1f904314ff47946179b6b1f188d5d35924"
 dependencies = [
  "base64-codec",
+ "io-free",
  "log",
  "secrecy",
- "thiserror",
 ]
 
 [[package]]
@@ -555,7 +552,6 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
- "thiserror",
  "url",
 ]
 
@@ -793,13 +789,14 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pimalaya-stream"
 version = "0.4.1"
-source = "git+https://github.com/pimalaya/stream?branch=coroutine-v2#52e718f9dfb6232017372dc08ee1534f9bbc6ac0"
+source = "git+https://github.com/pimalaya/stream?branch=coroutine-v2#f204308a3926049ab7270cb907726f9ce1cee745"
 dependencies = [
  "anyhow",
  "io-free",
  "io-proxy",
  "log",
  "native-tls",
+ "percent-encoding",
  "rustls",
  "rustls-platform-verifier",
  "secrecy",

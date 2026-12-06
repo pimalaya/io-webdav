@@ -61,13 +61,14 @@
 //!
 //! [`supported_reports`]: crate::rfc4918::WebdavResponseEntry::supported_reports
 
+use core::fmt;
+
 use alloc::{format, string::String, vec, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
+use io_http::{coroutine::HttpSend, rfc3986::redact::HttpUrlLog};
 use log::trace;
 use secrecy::SecretString;
-use thiserror::Error;
 use url::Url;
 
 use crate::rfc4918::{
@@ -122,19 +123,45 @@ pub struct WebdavSyncChange {
 }
 
 /// Failure causes during a collection enumeration.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum WebdavSyncCollectionError {
     /// The server rejected the sync token; a full enumeration is needed.
-    #[error("WebDAV server rejected the sync token; run a full enumeration")]
     InvalidSyncToken,
     /// The server does not implement the report at all (RFC 3253 §3.6); the
     /// [`fallback`](WebdavSyncCollectionOptions::fallback) enumerates it
     /// anyway.
-    #[error("WebDAV server does not implement `sync-collection`; enumerate with the fallback")]
     UnsupportedReport,
     /// The underlying WebDAV send failed.
-    #[error(transparent)]
-    Send(#[from] WebdavSendError),
+    Send(WebdavSendError),
+}
+
+impl fmt::Display for WebdavSyncCollectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSyncToken => {
+                f.write_str("WebDAV server rejected the sync token; run a full enumeration")
+            }
+            Self::UnsupportedReport => f.write_str(
+                "WebDAV server does not implement `sync-collection`; enumerate with the fallback",
+            ),
+            Self::Send(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl core::error::Error for WebdavSyncCollectionError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Send(err) => core::error::Error::source(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<WebdavSendError> for WebdavSyncCollectionError {
+    fn from(err: WebdavSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Options for [`webdav_sync_collection`].
@@ -247,16 +274,22 @@ fn from_multistatus(
             Some(404) => delta.vanished.push(entry.href),
             Some(507) => delta.truncated = true,
             _ if same_path(href_path(&entry.href).trim_end_matches('/'), collection) => {
-                trace!("skip enumeration self-entry {}", entry.href);
+                trace!("skip enumeration self-entry {}", HttpUrlLog(&entry.href));
             }
             Some(status) if status / 100 != 2 => {
                 let id = entry.id().into_owned();
                 if id.is_empty() {
-                    trace!("skip enumeration row {} naming no member", entry.href);
+                    trace!(
+                        "skip enumeration row {} naming no member",
+                        HttpUrlLog(&entry.href)
+                    );
                     continue;
                 }
 
-                trace!("enumeration row {} unreadable: {status}", entry.href);
+                trace!(
+                    "enumeration row {} unreadable: {status}",
+                    HttpUrlLog(&entry.href)
+                );
                 delta.unreadable.push(WebdavUnreadableEntry {
                     id,
                     href: entry.href,

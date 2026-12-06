@@ -52,7 +52,6 @@ use io_http::{
     rfc9110::{request::HttpRequest, response::HttpResponse, send::HttpRedirect},
 };
 use log::{debug, trace};
-use thiserror::Error;
 use url::Url;
 
 use crate::rfc4918::{
@@ -73,12 +72,10 @@ pub struct WebdavSendOk<T> {
 ///
 /// Its [`Debug`](fmt::Debug) shows the URL of an unexpected redirect as its
 /// [`Display`](fmt::Display) does, through io-http's [`HttpUrlLog`].
-#[derive(Error)]
 pub enum WebdavSendError {
     /// The server returned a non-2xx HTTP status. The body is kept verbatim for
     /// callers inspecting it, but renders as a
     /// [summary](crate::rfc4918::summarize_body).
-    #[error("WebDAV server returned HTTP {status}{}", summarized(body))]
     HttpStatus {
         /// The non-2xx status the server answered with.
         status: u16,
@@ -91,10 +88,6 @@ pub enum WebdavSendError {
     /// report being the only request that can be unimplemented while the
     /// resource exists; the consumer enumerates another way rather than
     /// giving up.
-    #[error(
-        "WebDAV server does not implement the report (HTTP {status}){}",
-        summarized(body)
-    )]
     UnsupportedReport {
         /// The status the server wrapped the refusal in.
         status: u16,
@@ -108,10 +101,6 @@ pub enum WebdavSendError {
     /// that carry a `UID`; one variant serves both flavours, the caller
     /// knowing which one it called. The consumer fixes the source, this layer
     /// neither retries nor renames.
-    #[error(
-        "WebDAV collection already holds a resource with the same UID (HTTP {status}){}",
-        summarized(body)
-    )]
     DuplicateUid {
         /// The status the server wrapped the refusal in.
         status: u16,
@@ -122,10 +111,6 @@ pub enum WebdavSendError {
     /// match type it does not support (`supported-filter`), or a collation it
     /// does not know (`supported-collation`), both RFC 6352 §8.6. Raised by
     /// the card list coroutine, the one sending a caller's filter.
-    #[error(
-        "WebDAV server does not support the query filter (HTTP {status}){}",
-        summarized(body)
-    )]
     UnsupportedFilter {
         /// The status the server wrapped the refusal in.
         status: u16,
@@ -134,22 +119,17 @@ pub enum WebdavSendError {
     },
     /// The server answered with a redirect, to this URL, where none was
     /// expected.
-    #[error("WebDAV server returned unexpected redirect to {}", HttpUrlLog(.0.as_str()))]
     UnexpectedRedirect(Url),
     /// The server answered a `DELETE`, `COPY` or `MOVE` with a 207 naming the
     /// members it failed on (RFC 4918 §9.6.1, §9.8.5, §9.9.4).
-    #[error("WebDAV server failed on {}", joined(.0))]
     MemberFailures(Vec<WebdavMemberFailure>),
     /// The value of the named request header carries a control character,
     /// which could end its line; nothing was sent.
-    #[error("WebDAV request header {0} carries a control character")]
     InvalidHeader(String),
     /// The multistatus body could not be parsed.
-    #[error(transparent)]
-    Multistatus(#[from] WebdavMultistatusParseError),
+    Multistatus(WebdavMultistatusParseError),
     /// The HTTP exchange failed.
-    #[error("WebDAV send failed: {0}")]
-    Send(#[from] HttpSendError),
+    Send(HttpSendError),
 }
 
 impl fmt::Debug for WebdavSendError {
@@ -174,6 +154,69 @@ impl fmt::Debug for WebdavSendError {
             Self::Multistatus(err) => f.debug_tuple("Multistatus").field(err).finish(),
             Self::Send(err) => f.debug_tuple("Send").field(err).finish(),
         }
+    }
+}
+
+impl fmt::Display for WebdavSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HttpStatus { status, body } => {
+                let body = summarized(body);
+                write!(f, "WebDAV server returned HTTP {status}{body}")
+            }
+            Self::UnsupportedReport { status, body } => {
+                let body = summarized(body);
+                let message = "WebDAV server does not implement the report";
+                write!(f, "{message} (HTTP {status}){body}")
+            }
+            Self::DuplicateUid { status, body } => {
+                let body = summarized(body);
+                let message = "WebDAV collection already holds a resource with the same UID";
+                write!(f, "{message} (HTTP {status}){body}")
+            }
+            Self::UnsupportedFilter { status, body } => {
+                let body = summarized(body);
+                let message = "WebDAV server does not support the query filter";
+                write!(f, "{message} (HTTP {status}){body}")
+            }
+            Self::UnexpectedRedirect(url) => {
+                let url = HttpUrlLog(url.as_str());
+                write!(f, "WebDAV server returned unexpected redirect to {url}")
+            }
+            Self::MemberFailures(failures) => {
+                write!(f, "WebDAV server failed on {}", joined(failures))
+            }
+            Self::InvalidHeader(name) => {
+                write!(
+                    f,
+                    "WebDAV request header {name} carries a control character"
+                )
+            }
+            Self::Multistatus(err) => fmt::Display::fmt(err, f),
+            Self::Send(_) => f.write_str("WebDAV send failed"),
+        }
+    }
+}
+
+impl core::error::Error for WebdavSendError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Multistatus(err) => core::error::Error::source(err),
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<WebdavMultistatusParseError> for WebdavSendError {
+    fn from(err: WebdavMultistatusParseError) -> Self {
+        Self::Multistatus(err)
+    }
+}
+
+impl From<HttpSendError> for WebdavSendError {
+    fn from(err: HttpSendError) -> Self {
+        Self::Send(err)
     }
 }
 

@@ -86,7 +86,6 @@ use io_http::{
 #[cfg(feature = "std")]
 use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
 use secrecy::SecretString;
-use thiserror::Error;
 use url::Url;
 
 use crate::{
@@ -216,32 +215,24 @@ fn url_log(url: &Option<Url>) -> Option<HttpUrlLog<'_>> {
 ///
 /// Its [`Debug`](fmt::Debug) shows the URL of a relocated discovery as its
 /// [`Display`](fmt::Display) does, through io-http's [`HttpUrlLog`].
-#[derive(Error)]
 pub enum WebdavClientError {
     /// A WebDAV request failed.
-    #[error(transparent)]
-    Send(#[from] WebdavSendError),
+    Send(WebdavSendError),
     /// A discovery request failed.
-    #[error(transparent)]
-    WebdavFollowRedirects(#[from] WebdavFollowRedirectsError),
+    WebdavFollowRedirects(WebdavFollowRedirectsError),
     /// A collection enumeration failed.
-    #[error(transparent)]
-    WebdavSyncCollection(#[from] WebdavSyncCollectionError),
+    WebdavSyncCollection(WebdavSyncCollectionError),
     /// An id was refused before any request was asked: it would address
     /// another resource than the one meant.
-    #[error(transparent)]
-    InvalidId(#[from] WebdavIdError),
+    InvalidId(WebdavIdError),
     /// The client has no principal URL yet; `current_user_principal` must run
     /// first.
-    #[error("WebDAV client missing principal URL; call `current_user_principal` first")]
     MissingPrincipal,
     /// The client has no calendar home-set yet; `calendar_home_set` must run
     /// first.
-    #[error("WebDAV client missing calendar home-set; call `calendar_home_set` first")]
     MissingCalendarHomeSet,
     /// The client has no addressbook home-set yet; `addressbook_home_set` must
     /// run first.
-    #[error("WebDAV client missing addressbook home-set; call `addressbook_home_set` first")]
     MissingAddressbookHomeSet,
     /// A discovery request ended on another origin than the base URL, its
     /// host having followed a redirect there: this URL, where it ended.
@@ -251,25 +242,21 @@ pub enum WebdavClientError {
     /// accepting the move builds a new client with this URL as its base URL,
     /// which sends that origin the credential: the decision to trust it is
     /// the caller's, as for any base URL.
-    #[error("WebDAV discovery ended on another origin, at {}", HttpUrlLog(.0.as_str()))]
     DiscoveryRelocated(Url),
     /// The server refused one or more properties of a `PROPPATCH` (RFC 4918
     /// §9.2). The request itself succeeded: a `PROPPATCH` answers 207 whatever
     /// it decided, so only the multistatus tells whether anything changed.
-    #[error("WebDAV server rejected the property update: {}", join_failures(.0))]
     PropertiesRejected(Vec<WebdavPropFailure>),
     /// The server answered a `PROPPATCH` without mentioning the properties it
     /// was asked to change. RFC 4918 §9.2.1 wants a propstat for each of them,
     /// so a silent response is a change that did not happen: iCloud answers
     /// this way for a collection it does not have.
-    #[error("WebDAV server ignored the property update: {}", .0.join(", "))]
     PropertiesIgnored(Vec<String>),
     /// The implementor's own transport failed.
     ///
     /// `WebdavClientStd` answers its network failures to the coroutine, so
     /// they come back in its error; this variant is for failures outside any
     /// coroutine, such as a JNI upcall or a runtime-specific socket error.
-    #[error(transparent)]
     Transport(Box<dyn core::error::Error + Send + Sync>),
 }
 
@@ -359,6 +346,76 @@ fn join_failures(failures: &[WebdavPropFailure]) -> String {
         .map(WebdavPropFailure::to_string)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+impl fmt::Display for WebdavClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Send(err) => fmt::Display::fmt(err, f),
+            Self::WebdavFollowRedirects(err) => fmt::Display::fmt(err, f),
+            Self::WebdavSyncCollection(err) => fmt::Display::fmt(err, f),
+            Self::InvalidId(err) => fmt::Display::fmt(err, f),
+            Self::MissingPrincipal => f.write_str(
+                "WebDAV client missing principal URL; call `current_user_principal` first",
+            ),
+            Self::MissingCalendarHomeSet => f.write_str(
+                "WebDAV client missing calendar home-set; call `calendar_home_set` first",
+            ),
+            Self::MissingAddressbookHomeSet => f.write_str(
+                "WebDAV client missing addressbook home-set; call `addressbook_home_set` first",
+            ),
+            Self::DiscoveryRelocated(url) => {
+                let url = HttpUrlLog(url.as_str());
+                write!(f, "WebDAV discovery ended on another origin, at {url}")
+            }
+            Self::PropertiesRejected(failures) => {
+                let failures = join_failures(failures);
+                write!(f, "WebDAV server rejected the property update: {failures}")
+            }
+            Self::PropertiesIgnored(names) => {
+                let names = names.join(", ");
+                write!(f, "WebDAV server ignored the property update: {names}")
+            }
+            Self::Transport(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl core::error::Error for WebdavClientError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Send(err) => core::error::Error::source(err),
+            Self::WebdavFollowRedirects(err) => core::error::Error::source(err),
+            Self::WebdavSyncCollection(err) => core::error::Error::source(err),
+            Self::InvalidId(err) => core::error::Error::source(err),
+            Self::Transport(err) => err.as_ref().source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<WebdavSendError> for WebdavClientError {
+    fn from(err: WebdavSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<WebdavFollowRedirectsError> for WebdavClientError {
+    fn from(err: WebdavFollowRedirectsError) -> Self {
+        Self::WebdavFollowRedirects(err)
+    }
+}
+
+impl From<WebdavSyncCollectionError> for WebdavClientError {
+    fn from(err: WebdavSyncCollectionError) -> Self {
+        Self::WebdavSyncCollection(err)
+    }
+}
+
+impl From<WebdavIdError> for WebdavClientError {
+    fn from(err: WebdavIdError) -> Self {
+        Self::InvalidId(err)
+    }
 }
 
 /// Turns a `PROPPATCH` outcome into a result: a property the server refused

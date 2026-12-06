@@ -84,8 +84,10 @@
 //! any level; a response body is traced whole, the multistatus a `PROPFIND`, a
 //! `PROPPATCH` or a `REPORT` answers, the calendar and address data a `REPORT`
 //! returns included, so a trace log holds the user's events and contacts. A
-//! URL is logged through io-http's `HttpUrlLog`, its userinfo and its query
-//! values redacted.
+//! URL, an href a server answered included, is logged and shown in an error
+//! through io-http's `HttpUrlLog`, its userinfo and its query values
+//! redacted. An error says its own level only: the error it wraps is its
+//! `source()`, so a caller prints the whole cause by walking the chain.
 //!
 //! The crate stays byte-oriented. An iCalendar or vCard payload is carried as
 //! raw bytes in both directions, the parse belonging to ical and vcard

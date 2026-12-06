@@ -953,6 +953,39 @@ fn delete_copy_and_move_fail_on_a_multistatus_naming_a_failed_member() {
     assert!(matches!(err, WebdavSendError::MemberFailures(failures) if failures == locked));
 }
 
+/// A failed member and a response whose properties do not read name their
+/// href through io-http's `HttpUrlLog`, in the message and in the `Debug`:
+/// an absolute href shows no userinfo and no query value.
+#[test]
+fn server_hrefs_in_errors_show_redacted() {
+    let href = "https://alice:hunter2@dav.example.org/dav/x.ics?token=s3cr3t";
+    let shown = "https://[REDACTED]@dav.example.org/dav/x.ics?token=[REDACTED]";
+    let xml = format!(
+        r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>{href}</d:href><d:status>HTTP/1.1 423 Locked</d:status></d:response></d:multistatus>"#
+    );
+
+    let delete = webdav_delete(IO, base(), None, UA, "personal/", None);
+    let (_, ret) = exchange(delete, &multistatus_response(&xml));
+    let member = ret.expect_err("DELETE answered 207 passed for a success");
+    let props = WebdavMultistatusParseError::InvalidProps {
+        href: href.into(),
+        reason: "invalid type".into(),
+    };
+
+    let views = [
+        member.to_string(),
+        format!("{member:?}"),
+        props.to_string(),
+        format!("{props:?}"),
+    ];
+
+    for view in views {
+        assert!(!view.contains("hunter2"), "{view}");
+        assert!(!view.contains("s3cr3t"), "{view}");
+        assert!(view.contains(shown), "{view}");
+    }
+}
+
 #[test]
 fn delete_tells_a_multistatus_it_cannot_read_from_a_success() {
     let delete = webdav_delete(IO, base(), None, UA, "personal/", None);

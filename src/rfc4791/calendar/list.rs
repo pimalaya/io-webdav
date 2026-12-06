@@ -36,7 +36,7 @@
 use alloc::{collections::BTreeSet, string::String, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
+use io_http::{coroutine::HttpSend, rfc3986::redact::HttpUrlLog};
 use log::trace;
 use secrecy::SecretString;
 use serde::Deserialize;
@@ -121,7 +121,7 @@ fn from_response(
         .resourcetype
         .is_some_and(|types| types.0.contains_key(CALENDAR.local))
     {
-        trace!("skip non-calendar response {}", response.href);
+        trace!("skip non-calendar response {}", HttpUrlLog(&response.href));
         return None;
     }
 

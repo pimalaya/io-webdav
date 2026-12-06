@@ -873,6 +873,59 @@ fn io_failures_surface_as_io_errors() {
     assert!(err.http_send_error().is_some());
 }
 
+/// No error message repeats the message of an error it wraps: each level
+/// of the chain walked through `source()` says its own part once.
+#[test]
+fn no_error_message_repeats_its_source() {
+    use std::error::Error;
+
+    use io_webdav::{
+        rfc4918::{WebdavMultistatusParseError, request::WebdavRequest, send::webdav_send},
+        rfc6578::sync_collection::WebdavSyncCollectionError,
+    };
+
+    let base = base();
+    let request = WebdavRequest::get(&base, None, "io-webdav/test", "/x").body(Vec::new());
+    let lost = HttpSendError::Connect(NetError::Eof);
+    let run = script(webdav_send(IO, request), vec![fail(lost)]);
+    assert!(run.wire().starts_with("GET /x HTTP/1.1\r\n"));
+    let Err(send) = run.output else {
+        panic!("a lost exchange passed for a success");
+    };
+
+    let lost = || HttpSendError::Connect(NetError::Eof);
+    let parse = || WebdavMultistatusParseError::Incomplete(1);
+    let transport = HttpClientError::Send(HttpSendError::Net(NetError::Interrupted));
+
+    let errors: Vec<Box<dyn Error>> = vec![
+        Box::new(WebdavClientError::from(send)),
+        Box::new(WebdavSendError::Multistatus(parse())),
+        Box::new(WebdavClientError::from(WebdavFollowRedirectsError::Send(
+            lost(),
+        ))),
+        Box::new(WebdavClientError::from(WebdavFollowRedirectsError::from(
+            parse(),
+        ))),
+        Box::new(WebdavClientError::from(WebdavSyncCollectionError::Send(
+            WebdavSendError::Send(lost()),
+        ))),
+        Box::new(WebdavClientError::Transport(Box::new(transport))),
+    ];
+
+    for err in errors {
+        let top = err.to_string();
+        let mut cur = err.source();
+
+        while let Some(source) = cur {
+            assert!(
+                !top.contains(&source.to_string()),
+                "{top:?} repeats {source}"
+            );
+            cur = source.source();
+        }
+    }
+}
+
 // --- CalDAV methods ---
 
 #[test]

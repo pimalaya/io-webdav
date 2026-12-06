@@ -33,7 +33,7 @@
 use alloc::{collections::BTreeSet, string::String};
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
+use io_http::{coroutine::HttpSend, rfc3986::redact::HttpUrlLog};
 use log::trace;
 use secrecy::SecretString;
 use serde::Deserialize;
@@ -100,7 +100,10 @@ fn from_response(
         .resourcetype
         .is_some_and(|types| types.0.contains_key(ADDRESSBOOK.local))
     {
-        trace!("skip non-addressbook response {}", response.href);
+        trace!(
+            "skip non-addressbook response {}",
+            HttpUrlLog(&response.href)
+        );
         return None;
     }
 

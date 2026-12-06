@@ -10,7 +10,7 @@
 //! not by prefix. An element kept as raw XML is cut from the body as sent and
 //! carries the namespace declarations it inherited, so it stands alone.
 
-use core::str;
+use core::{fmt, str};
 
 use alloc::{
     borrow::Cow,
@@ -18,8 +18,6 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-
-use thiserror::Error;
 
 use crate::{
     rfc4791::calendar::CALDAV,
@@ -38,28 +36,21 @@ use crate::{
 pub const BODY_MAX_DEPTH: usize = 64;
 
 /// Failure causes while parsing a request body.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WebdavBodyParseError {
     /// The body is not UTF-8.
-    #[error("WebDAV request body is not UTF-8")]
     NotUtf8,
     /// The body is not one whole XML document.
-    #[error("WebDAV request body is not one whole XML document")]
     Malformed,
     /// The body nests elements deeper than the given depth.
-    #[error("WebDAV request body nests elements deeper than {0}")]
     TooDeep(usize),
     /// The body uses a namespace prefix it never declared.
-    #[error("WebDAV request body uses the undeclared prefix {0}")]
     UnboundPrefix(String),
     /// The body is rooted at another element than the method takes.
-    #[error("WebDAV request body is rooted at {{{}}}{}", .0.ns, .0.local)]
     UnexpectedRoot(WebdavName),
     /// A required element is missing.
-    #[error("WebDAV request body misses the {0} element")]
     Missing(&'static str),
     /// An element or attribute holds a value the RFC does not allow.
-    #[error("WebDAV request body holds an invalid {element}: {value}")]
     Invalid {
         /// The element or attribute.
         element: &'static str,
@@ -67,6 +58,33 @@ pub enum WebdavBodyParseError {
         value: String,
     },
 }
+
+impl fmt::Display for WebdavBodyParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotUtf8 => f.write_str("WebDAV request body is not UTF-8"),
+            Self::Malformed => f.write_str("WebDAV request body is not one whole XML document"),
+            Self::TooDeep(depth) => {
+                write!(f, "WebDAV request body nests elements deeper than {depth}")
+            }
+            Self::UnboundPrefix(prefix) => {
+                write!(f, "WebDAV request body uses the undeclared prefix {prefix}")
+            }
+            Self::UnexpectedRoot(name) => {
+                let WebdavName { ns, local } = name;
+                write!(f, "WebDAV request body is rooted at {{{ns}}}{local}")
+            }
+            Self::Missing(element) => {
+                write!(f, "WebDAV request body misses the {element} element")
+            }
+            Self::Invalid { element, value } => {
+                write!(f, "WebDAV request body holds an invalid {element}: {value}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for WebdavBodyParseError {}
 
 /// The properties a `PROPFIND` or a `REPORT` asks for (RFC 4918 §14.20).
 #[derive(Clone, Debug, Eq, PartialEq)]
