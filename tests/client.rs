@@ -1354,25 +1354,37 @@ fn delete_after_create(client: &mut Scripted) -> Result<(), WebdavClientError> {
     client.item_delete("personal", "task-1.ics", None)
 }
 
+/// Runs the request the server keeps the connection alive after, then an
+/// enumeration, a `REPORT` io-http's layer holds safe to send again.
+fn enum_after_create(client: &mut Scripted) -> Result<(), WebdavClientError> {
+    client
+        .item_create("personal", "task-0.ics", Vec::new())
+        .expect("create item");
+    client.item_enum("personal", "").map(|_| ())
+}
+
+/// An empty multistatus, answering an enumeration.
+fn enumerated() -> Read {
+    Read::Bytes(multistatus_response("<d:multistatus xmlns:d=\"DAV:\"/>"))
+}
+
 /// The server closed the connection it kept alive before reading the next
 /// request: the layer sends it again once, on a new connection.
 #[test]
 fn a_client_given_a_way_to_reconnect_resends_once() {
-    let deleted = Read::Bytes(http_response("204 No Content", &[], ""));
-    let mut client = kept_alive([Read::Bytes(Vec::new()), deleted]);
+    let mut client = kept_alive([Read::Bytes(Vec::new()), enumerated()]);
 
-    delete_after_create(&mut client).expect("delete item on a fresh connection");
+    enum_after_create(&mut client).expect("enumerate on a fresh connection");
     assert_eq!(client.wire.connects, 2);
 
     let written = client.wire.written_lowercase();
-    let delete = "delete /dav/calendars/personal/task-1.ics http/1.1\r\n";
-    assert_eq!(written.matches(delete).count(), 2, "{written}");
+    let report = "report /dav/calendars/personal/ http/1.1\r\n";
+    assert_eq!(written.matches(report).count(), 2, "{written}");
 }
 
 #[test]
 fn a_write_meeting_a_reset_socket_is_resent() {
-    let deleted = Read::Bytes(http_response("204 No Content", &[], ""));
-    let mut client = kept_alive([deleted]);
+    let mut client = kept_alive([enumerated()]);
     client.wire.write_fails = 0;
 
     client
@@ -1380,17 +1392,17 @@ fn a_write_meeting_a_reset_socket_is_resent() {
         .expect("create item");
     client.wire.write_fails = 1;
     client
-        .item_delete("personal", "task-1.ics", None)
-        .expect("delete item on a fresh connection");
+        .item_enum("personal", "")
+        .expect("enumerate on a fresh connection");
     assert_eq!(client.wire.connects, 2);
 }
 
 #[test]
 fn a_read_meeting_a_reset_socket_is_resent() {
-    let deleted = Read::Bytes(http_response("204 No Content", &[], ""));
-    let mut client = kept_alive([Read::Fail(refused("connection reset")), deleted]);
+    let reset = Read::Fail(refused("connection reset"));
+    let mut client = kept_alive([reset, enumerated()]);
 
-    delete_after_create(&mut client).expect("delete item on a fresh connection");
+    enum_after_create(&mut client).expect("enumerate on a fresh connection");
     assert_eq!(client.wire.connects, 2);
 }
 
@@ -1398,7 +1410,7 @@ fn a_read_meeting_a_reset_socket_is_resent() {
 fn a_request_is_resent_once_at_most() {
     let mut client = kept_alive([Read::Bytes(Vec::new()), Read::Bytes(Vec::new())]);
 
-    let err = delete_after_create(&mut client).unwrap_err();
+    let err = enum_after_create(&mut client).unwrap_err();
     assert!(err.http_send_error().is_some(), "{err:?}");
     assert_eq!(client.wire.connects, 2);
 }
@@ -1408,7 +1420,7 @@ fn a_failed_reconnect_surfaces() {
     let mut client = kept_alive([Read::Bytes(Vec::new())]);
     client.wire.max_connects = Some(1);
 
-    let err = delete_after_create(&mut client).unwrap_err();
+    let err = enum_after_create(&mut client).unwrap_err();
     assert!(
         matches!(err.http_send_error(), Some(HttpSendError::Connect(_))),
         "{err:?}"
@@ -1416,9 +1428,7 @@ fn a_failed_reconnect_surfaces() {
 }
 
 /// A WebDAV write lost on a reused connection fails, sent once: io-http's
-/// layer resends no `PROPPATCH`, where master resent any method. Whether a
-/// write should go again is an open owner question (change coroutine-v2,
-/// tasks.md).
+/// layer sends no write again, its first attempt having perhaps landed.
 #[test]
 fn a_write_lost_on_a_reused_connection_is_sent_once() {
     let mut client = kept_alive([Read::Bytes(Vec::new())]);
@@ -1441,14 +1451,13 @@ fn a_write_lost_on_a_reused_connection_is_sent_once() {
     assert_eq!(written.matches(proppatch).count(), 1, "{written}");
 }
 
-/// A create lost on a reused connection after it landed is resent by the
-/// layer, and the server, holding the item already, refuses the
-/// `If-None-Match: *` of the second: a plain 412, no network failure nor
-/// duplicate UID, the caller reading the item again before concluding.
-/// Whether io-http should resend writes is an open owner question (change
-/// coroutine-v2, tasks.md).
+/// A create lost on a reused connection fails with the network error that
+/// lost it, the `PUT` written once and no new connection opened: its first
+/// attempt may have landed, and a resend would read a 412 from the
+/// `If-None-Match: *` it carries. The 412 scripted after the loss is never
+/// read.
 #[test]
-fn a_create_resent_after_it_landed_reads_412() {
+fn a_create_lost_on_a_reused_connection_fails_with_the_network_error() {
     let precondition = Read::Bytes(http_response("412 Precondition Failed", &[], ""));
     let mut client = kept_alive([Read::Bytes(Vec::new()), precondition]);
 
@@ -1461,22 +1470,22 @@ fn a_create_resent_after_it_landed_reads_412() {
 
     let written = client.wire.written_lowercase();
     let put = "put /dav/calendars/personal/task-1.ics http/1.1\r\n";
-    assert_eq!(written.matches(put).count(), 2, "{written}");
+    assert_eq!(written.matches(put).count(), 1, "{written}");
     assert!(written.contains("if-none-match: *"), "{written}");
-    assert!(err.http_send_error().is_none(), "{err:?}");
-    assert!(!err.is_duplicate_uid());
+    assert_eq!(client.wire.connects, 1);
     assert!(
         matches!(
-            err,
-            WebdavClientError::Send(WebdavSendError::HttpStatus { status: 412, .. })
+            err.http_send_error(),
+            Some(HttpSendError::Send(Http11SendError::Eof))
         ),
         "{err:?}"
     );
+    assert!(!err.is_duplicate_uid());
 }
 
-/// The same for a `DELETE`, the server answering the second with a 404.
+/// The same for a `DELETE`, which a resend would answer with a 404.
 #[test]
-fn a_delete_resent_after_it_landed_reads_404() {
+fn a_delete_lost_on_a_reused_connection_fails_with_the_network_error() {
     let missing = Read::Bytes(http_response("404 Not Found", &[], ""));
     let mut client = kept_alive([Read::Bytes(Vec::new()), missing]);
 
@@ -1484,12 +1493,12 @@ fn a_delete_resent_after_it_landed_reads_404() {
 
     let written = client.wire.written_lowercase();
     let delete = "delete /dav/calendars/personal/task-1.ics http/1.1\r\n";
-    assert_eq!(written.matches(delete).count(), 2, "{written}");
-    assert!(err.http_send_error().is_none(), "{err:?}");
+    assert_eq!(written.matches(delete).count(), 1, "{written}");
+    assert_eq!(client.wire.connects, 1);
     assert!(
         matches!(
-            err,
-            WebdavClientError::Send(WebdavSendError::HttpStatus { status: 404, .. })
+            err.http_send_error(),
+            Some(HttpSendError::Send(Http11SendError::Eof))
         ),
         "{err:?}"
     );

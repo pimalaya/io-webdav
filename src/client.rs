@@ -540,16 +540,14 @@ macro_rules! webdav_client_methods {
         ///
         /// A host answering with io-http's layer, as `WebdavClientStd` does,
         /// gets its resend: a request lost on a reused connection before any
-        /// byte of its response is sent again once on a new connection, for a
-        /// `GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`, `TRACE`, `PROPFIND` or
-        /// `REPORT`. A write whose first attempt landed then answers its
-        /// resend misleadingly: a create (sent with `If-None-Match: *`) or an
-        /// update gated on `if_match` fails with a 412, a delete with a 404
-        /// (a 412 when gated on `if_match`), as
-        /// [`WebdavClientError::Send`] of an `HttpStatus`, for which
-        /// [`WebdavClientError::http_send_error`] gives `None` and
-        /// [`WebdavClientError::is_duplicate_uid`] `false`. Read the resource
-        /// again before taking such a failure for a concurrent change.
+        /// byte of its response is sent again once on a new connection when
+        /// its method is safe, a `GET`, `HEAD`, `OPTIONS`, `TRACE`,
+        /// `PROPFIND` or `REPORT`. A write (`PUT`, `DELETE`, `PROPPATCH`,
+        /// `MKCOL`, `MKCALENDAR`, `COPY`, `MOVE`) lost that way is written
+        /// once and fails with the network error that lost it, which
+        /// [`WebdavClientError::http_send_error`] finds: its first attempt
+        /// may have landed, so read the resource again before sending it
+        /// again.
         ///
         /// The trait is not dyn-compatible, because [`run`] is generic.
         ///
@@ -694,9 +692,9 @@ macro_rules! webdav_client_methods {
         /// 3xx response back unchanged, never following it, answering
         /// [`HttpRedirectDecide`] to decide a redirect of the discovery; a
         /// discovery followed to another origin fails with
-        /// [`WebdavClientError::DiscoveryRelocated`]; and a write resent by
-        /// io-http's layer after its first attempt landed fails with a 412 or
-        /// a 404, to read again before taking it for a concurrent change.
+        /// [`WebdavClientError::DiscoveryRelocated`]; and a write lost with a
+        /// reused connection fails with its network error, written once, to
+        /// read the resource again before sending it again.
         ///
         /// [`run`]: Self::run
         /// [`HttpRedirectDecide`]: io_http::coroutine::HttpRedirectDecide
@@ -865,10 +863,11 @@ webdav_client_methods! {
 
     /// Deletes a calendar collection.
     ///
-    /// A 404 after a lost connection may answer the caller's own deletion:
-    /// io-http's layer resends a `DELETE` once on a new connection, and a
-    /// first attempt that landed left nothing for the second to delete (see
-    /// [`WebdavClient`]). List the calendars again before concluding.
+    /// A `DELETE` lost with a reused connection fails with its network error,
+    /// written once: io-http's layer never sends a write again, since its
+    /// first attempt may have landed (see [`WebdavClient`]). List the
+    /// calendars again before deleting again: a landed deletion left nothing
+    /// to delete, and a second one fails with a 404.
     fn calendar_delete(calendar_id: &str) -> () {
         |ctx| {
             let home = calendar_home(ctx)?;
@@ -937,10 +936,11 @@ webdav_client_methods! {
 
     /// Creates a calendar item by id.
     ///
-    /// A 412 after a lost connection may answer the caller's own create:
-    /// io-http's layer resends a `PUT` once on a new connection, and a first
-    /// attempt that landed made the `If-None-Match: *` of the second fail (see
-    /// [`WebdavClient`]). Read the item again before concluding.
+    /// A `PUT` lost with a reused connection fails with its network error,
+    /// written once: io-http's layer never sends a write again, since its
+    /// first attempt may have landed (see [`WebdavClient`]). Read the item
+    /// again before creating it again: a landed create makes the
+    /// `If-None-Match: *` of a second one fail with a 412.
     fn item_create(calendar_id: &str, id: &str, ical: Vec<u8>) -> CaldavItemCreateOk {
         |ctx| {
             let path = calendar_path(ctx, calendar_id)?;
@@ -951,10 +951,11 @@ webdav_client_methods! {
 
     /// Updates an existing calendar item, gated on `if_match` when given.
     ///
-    /// A 412 after a lost connection may answer the caller's own update:
-    /// io-http's layer resends a `PUT` once on a new connection, and a first
-    /// attempt that landed moved the ETag the second is gated on (see
-    /// [`WebdavClient`]). Read the item again before concluding.
+    /// A `PUT` lost with a reused connection fails with its network error,
+    /// written once: io-http's layer never sends a write again, since its
+    /// first attempt may have landed (see [`WebdavClient`]). Read the item
+    /// again before updating it again: a landed update moved the ETag a
+    /// second one gated on `if_match` names, which fails with a 412.
     fn item_update(
         calendar_id: &str,
         id: &str,
@@ -986,11 +987,11 @@ webdav_client_methods! {
 
     /// Deletes a calendar item, gated on `if_match` when given.
     ///
-    /// A 404, or a 412 when gated, after a lost connection may answer the
-    /// caller's own deletion: io-http's layer resends a `DELETE` once on a
-    /// new connection, and a first attempt that landed left nothing for the
-    /// second to delete (see [`WebdavClient`]). Enumerate the calendar again
-    /// before concluding.
+    /// A `DELETE` lost with a reused connection fails with its network error,
+    /// written once: io-http's layer never sends a write again, since its
+    /// first attempt may have landed (see [`WebdavClient`]). Enumerate the
+    /// calendar again before deleting again: a landed deletion left nothing
+    /// to delete, and a second one fails with a 404, or a 412 when gated.
     fn item_delete(calendar_id: &str, item_id: &str, if_match: Option<&str>) -> () {
         |ctx| {
             let path = calendar_path(ctx, calendar_id)?;
@@ -1040,10 +1041,11 @@ webdav_client_methods! {
 
     /// Deletes an addressbook collection.
     ///
-    /// A 404 after a lost connection may answer the caller's own deletion:
-    /// io-http's layer resends a `DELETE` once on a new connection, and a
-    /// first attempt that landed left nothing for the second to delete (see
-    /// [`WebdavClient`]). List the addressbooks again before concluding.
+    /// A `DELETE` lost with a reused connection fails with its network error,
+    /// written once: io-http's layer never sends a write again, since its
+    /// first attempt may have landed (see [`WebdavClient`]). List the
+    /// addressbooks again before deleting again: a landed deletion left
+    /// nothing to delete, and a second one fails with a 404.
     fn addressbook_delete(addressbook_id: &str) -> () {
         |ctx| {
             let home = addressbook_home(ctx)?;
@@ -1110,10 +1112,11 @@ webdav_client_methods! {
 
     /// Creates a card by id.
     ///
-    /// A 412 after a lost connection may answer the caller's own create:
-    /// io-http's layer resends a `PUT` once on a new connection, and a first
-    /// attempt that landed made the `If-None-Match: *` of the second fail (see
-    /// [`WebdavClient`]). Read the card again before concluding.
+    /// A `PUT` lost with a reused connection fails with its network error,
+    /// written once: io-http's layer never sends a write again, since its
+    /// first attempt may have landed (see [`WebdavClient`]). Read the card
+    /// again before creating it again: a landed create makes the
+    /// `If-None-Match: *` of a second one fail with a 412.
     fn card_create(addressbook_id: &str, id: &str, vcard: Vec<u8>) -> CarddavCardCreateOk {
         |ctx| {
             let path = addressbook_path(ctx, addressbook_id)?;
@@ -1124,10 +1127,11 @@ webdav_client_methods! {
 
     /// Updates an existing card, gated on `if_match` when given.
     ///
-    /// A 412 after a lost connection may answer the caller's own update:
-    /// io-http's layer resends a `PUT` once on a new connection, and a first
-    /// attempt that landed moved the ETag the second is gated on (see
-    /// [`WebdavClient`]). Read the card again before concluding.
+    /// A `PUT` lost with a reused connection fails with its network error,
+    /// written once: io-http's layer never sends a write again, since its
+    /// first attempt may have landed (see [`WebdavClient`]). Read the card
+    /// again before updating it again: a landed update moved the ETag a
+    /// second one gated on `if_match` names, which fails with a 412.
     fn card_update(
         addressbook_id: &str,
         id: &str,
@@ -1143,11 +1147,12 @@ webdav_client_methods! {
 
     /// Deletes a card, gated on `if_match` when given.
     ///
-    /// A 404, or a 412 when gated, after a lost connection may answer the
-    /// caller's own deletion: io-http's layer resends a `DELETE` once on a
-    /// new connection, and a first attempt that landed left nothing for the
-    /// second to delete (see [`WebdavClient`]). Enumerate the addressbook
-    /// again before concluding.
+    /// A `DELETE` lost with a reused connection fails with its network error,
+    /// written once: io-http's layer never sends a write again, since its
+    /// first attempt may have landed (see [`WebdavClient`]). Enumerate the
+    /// addressbook again before deleting again: a landed deletion left
+    /// nothing to delete, and a second one fails with a 404, or a 412 when
+    /// gated.
     fn card_delete(addressbook_id: &str, card_id: &str, if_match: Option<&str>) -> () {
         |ctx| {
             let path = addressbook_path(ctx, addressbook_id)?;
@@ -1198,17 +1203,15 @@ impl Default for WebdavClientStdOptions {
 /// Nothing is sent until the first method runs: the connections open as the
 /// requests need them, and a connection the server closed is reopened by the
 /// layer. A request lost on it before any byte of its response is sent again
-/// once when the layer holds its method safe to resend (`GET`, `HEAD`, `PUT`,
-/// `DELETE`, `OPTIONS`, `TRACE`, `PROPFIND`, `REPORT`); a WebDAV write
-/// (`PROPPATCH`, `MKCOL`, `MKCALENDAR`, `COPY`, `MOVE`) fails instead.
+/// once when its method is safe (`GET`, `HEAD`, `OPTIONS`, `TRACE`,
+/// `PROPFIND`, `REPORT`).
 ///
-/// A `PUT` or a `DELETE` whose first attempt landed answers its resend
-/// misleadingly: a create (sent with `If-None-Match: *`) or an update gated
-/// on `if_match` fails with a 412, a delete with a 404 (a 412 when gated on
-/// `if_match`), as [`WebdavClientError::Send`] of an `HttpStatus`, for which
-/// [`WebdavClientError::http_send_error`] gives `None` and
-/// [`WebdavClientError::is_duplicate_uid`] `false`. Read the resource again
-/// before taking such a failure for a concurrent change.
+/// A write (`PUT`, `DELETE`, `PROPPATCH`, `MKCOL`, `MKCALENDAR`, `COPY`,
+/// `MOVE`) lost that way is written once and fails with the network error
+/// that lost it, which [`WebdavClientError::http_send_error`] finds. Its first
+/// attempt may have landed: read the resource again before sending it again,
+/// since a create sent with `If-None-Match: *` or an update gated on
+/// `if_match` would then fail with a 412, a delete with a 404.
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub struct WebdavClientStd {

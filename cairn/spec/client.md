@@ -22,7 +22,7 @@ The client trait pair SHALL let an application run the methods over its own host
 - THEN the REPORT reaches the server on a fresh connection and its parsed multistatus is returned
 
 ### Requirement: Full client
-Under the `std` feature, `WebdavClientStd` SHALL implement the trait pair over io-http's `HttpClientStd` on pimalaya-stream's `NetHost`, opening `http` and `https` connections as the requests need them, one per origin, through the TLS and the proxy of its options (the default resolving the proxy from the environment), offering `http/1.1` through ALPN unless the options name protocols, and waiting 60 s for a read by default. Its layer resends a request lost on a reused connection as Closed connection says, so a `PUT` or a `DELETE` whose first attempt landed answers its resend misleadingly: a create (sent with `If-None-Match: *`) or an update gated on `If-Match` fails with a 412, a delete with a 404 (a 412 when gated on `If-Match`), as the client's send error of an HTTP status, for which the network failure accessor gives nothing and the duplicate-UID check says no. The docs of the trait pair, of `WebdavClientStd` and of the write methods (item and card create, update and delete, calendar and address book delete) SHALL say so, and that the caller reads the resource again before taking such a failure for a concurrent change.
+Under the `std` feature, `WebdavClientStd` SHALL implement the trait pair over io-http's `HttpClientStd` on pimalaya-stream's `NetHost`, opening `http` and `https` connections as the requests need them, one per origin, through the TLS and the proxy of its options (the default resolving the proxy from the environment), offering `http/1.1` through ALPN unless the options name protocols, and waiting 60 s for a read by default. Its layer resends only a request of a safe method lost on a reused connection, as Closed connection says, so a `PUT` or a `DELETE` lost that way fails with the network error that lost it, written once, which the network failure accessor finds. The docs of the trait pair, of `WebdavClientStd` and of the write methods (item and card create, update and delete, calendar and address book delete) SHALL say so, and that the caller reads the resource again before sending it again, since its first attempt may have landed: a second create sent with `If-None-Match: *` or update gated on `If-Match` would fail with a 412, a second delete with a 404.
 
 ### Requirement: TLS providers
 The crate SHALL pick no TLS provider: the application enables one on pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`).
@@ -55,7 +55,7 @@ Every client method taking a collection, item or card id, the own id of a calend
 - THEN the call fails with an invalid-id error naming `..` and no DELETE is written
 
 ### Requirement: Closed connection
-A request lost on a reused connection the server closed before any byte of its response arrived SHALL be sent again once on a fresh connection, by io-http's layer, for the methods it resends: `GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`, `TRACE`, and the safe WebDAV methods `PROPFIND` and `REPORT`. A WebDAV write (`PROPPATCH`, `MKCOL`, `MKCALENDAR`, `COPY`, `MOVE`) lost that way SHALL fail with the network error, sent once. A connection the server closes after a response SHALL be reopened for the next request. A resent `PUT` or `DELETE` whose first attempt landed SHALL reach the caller as the server answers the second: a 412 for a create sent with `If-None-Match: *` or a write gated on `If-Match`, a 404 for an ungated `DELETE`, each a send error of an HTTP status, no network failure and no duplicate UID.
+A request lost on a reused connection the server closed before any byte of its response arrived SHALL be sent again once on a fresh connection, by io-http's layer, when its method is safe: `GET`, `HEAD`, `OPTIONS`, `TRACE`, and the safe WebDAV methods `PROPFIND` and `REPORT`. A write (`PUT`, `DELETE`, `PROPPATCH`, `MKCOL`, `MKCALENDAR`, `COPY`, `MOVE`) lost that way SHALL fail with the network error that lost it, which `http_send_error` finds, written once and no new connection opened for it: its first attempt may have landed, and the caller reads the resource again before sending it again. A connection the server closes after a response SHALL be reopened for the next request.
 
 #### Scenario: The server closed after a write
 - GIVEN a server answering a PUT with Connection: close and closing
@@ -72,18 +72,18 @@ A request lost on a reused connection the server closed before any byte of its r
 - WHEN the layer finds the end of the stream
 - THEN the update fails with a network error, the PROPPATCH written once
 
-#### Scenario: A create resent after it landed
-- GIVEN a server that stored an item created with `If-None-Match: *` and closed the connection before answering
-- WHEN the layer resends the `PUT` on a new connection and the server refuses it
-- THEN the create fails with a 412 status error, no network failure and no duplicate UID, the `PUT` written twice
+#### Scenario: A create lost
+- GIVEN the same race for a `PUT` creating an item with `If-None-Match: *`
+- WHEN the layer finds the end of the stream
+- THEN the create fails with the network error, no duplicate UID, the `PUT` written once and no new connection opened
 
-#### Scenario: A delete resent after it landed
+#### Scenario: A delete lost
 - GIVEN the same race for an ungated `DELETE`
-- WHEN the layer resends it and the server finds nothing to delete
-- THEN the delete fails with a 404 status error, no network failure, the `DELETE` written twice
+- WHEN the layer finds the end of the stream
+- THEN the delete fails with the network error, the `DELETE` written once and no new connection opened
 
 ### Requirement: Client trait pair
-The crate SHALL offer, under the `client` feature and without std, a blocking `WebdavClient` and an async `WebdavClientAsync` trait, written once by one macro: an implementor gives `run`, which pumps a coroutine over io-http's `Http` vocabulary against its transport, and the accessors to a `WebdavContext` (base URL, `User-Agent`, credential, discovery caches), and inherits every method. Every request a method sends SHALL carry the credential `http_auth()` gives, an implementor overriding the accessor included. The async twin SHALL require `Send` only and return `Send` futures. The trait docs SHALL say that the host stamps the network profile, that the coroutines read with no deadline of their own, that a host hands a 3xx back unchanged and never follows it itself, answering `HttpRedirectDecide` to decide a redirect of the discovery, that a discovery followed to another origin fails (A relocated discovery), that a write io-http's layer resends after its first attempt landed fails with a 412 or a 404 (Closed connection), and why `http_auth()` gives an `Option<&SecretString>` where the other HTTP crates of the family require a credential: a WebDAV server may serve without authentication, and an application may configure none.
+The crate SHALL offer, under the `client` feature and without std, a blocking `WebdavClient` and an async `WebdavClientAsync` trait, written once by one macro: an implementor gives `run`, which pumps a coroutine over io-http's `Http` vocabulary against its transport, and the accessors to a `WebdavContext` (base URL, `User-Agent`, credential, discovery caches), and inherits every method. Every request a method sends SHALL carry the credential `http_auth()` gives, an implementor overriding the accessor included. The async twin SHALL require `Send` only and return `Send` futures. The trait docs SHALL say that the host stamps the network profile, that the coroutines read with no deadline of their own, that a host hands a 3xx back unchanged and never follows it itself, answering `HttpRedirectDecide` to decide a redirect of the discovery, that a discovery followed to another origin fails (A relocated discovery), that a write lost with a reused connection fails with its network error, written once, for the caller to read the resource again before sending it again (Closed connection), and why `http_auth()` gives an `Option<&SecretString>` where the other HTTP crates of the family require a credential: a WebDAV server may serve without authentication, and an application may configure none.
 
 #### Scenario: An application host
 - GIVEN an application implementing `run` over its own HTTP stack
