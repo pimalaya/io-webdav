@@ -35,6 +35,12 @@ use crate::{
 /// Deepest element nesting a request body parser accepts.
 pub const BODY_MAX_DEPTH: usize = 64;
 
+/// No declaration.
+const NONE: usize = usize::MAX;
+
+/// The XML namespace, bound to the `xml` prefix without a declaration.
+const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+
 /// Failure causes while parsing a request body.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WebdavBodyParseError {
@@ -140,12 +146,6 @@ pub struct WebdavDataRequest {
     pub xml: String,
 }
 
-/// No declaration.
-const NONE: usize = usize::MAX;
-
-/// The XML namespace, bound to the `xml` prefix without a declaration.
-const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
-
 /// An element of a request body, its name resolved.
 #[derive(Debug)]
 pub(crate) struct XmlNode<'a> {
@@ -167,25 +167,6 @@ pub(crate) struct XmlNode<'a> {
     end: usize,
     /// Innermost namespace declaration in scope.
     scope: usize,
-}
-
-/// A namespace declaration.
-#[derive(Debug)]
-struct XmlDecl<'a> {
-    prefix: &'a str,
-    uri: Cow<'a, str>,
-    /// Start offset of the declaring element.
-    owner: usize,
-    /// The declaration it shadows the chain of.
-    parent: usize,
-}
-
-/// A request body read into elements.
-#[derive(Debug)]
-pub(crate) struct XmlTree<'a> {
-    body: &'a str,
-    decls: Vec<XmlDecl<'a>>,
-    pub(crate) root: XmlNode<'a>,
 }
 
 impl<'a> XmlNode<'a> {
@@ -241,6 +222,25 @@ impl<'a> XmlNode<'a> {
     pub(crate) fn trimmed(&self) -> &str {
         self.text.trim()
     }
+}
+
+/// A namespace declaration.
+#[derive(Debug)]
+struct XmlDecl<'a> {
+    prefix: &'a str,
+    uri: Cow<'a, str>,
+    /// Start offset of the declaring element.
+    owner: usize,
+    /// The declaration it shadows the chain of.
+    parent: usize,
+}
+
+/// A request body read into elements.
+#[derive(Debug)]
+pub(crate) struct XmlTree<'a> {
+    body: &'a str,
+    decls: Vec<XmlDecl<'a>>,
+    pub(crate) root: XmlNode<'a>,
 }
 
 impl<'a> XmlTree<'a> {

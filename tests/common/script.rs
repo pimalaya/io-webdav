@@ -1,3 +1,5 @@
+//! # Scripted hosts
+//!
 //! Scripted hosts for the integration tests, of the shape every HTTP crate of
 //! the family shares.
 //!
@@ -24,6 +26,9 @@ use io_http::{
     layer::{HttpLayer, http_layer},
     rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
 };
+
+/// The handle every connection of a [`Wire`] gets.
+const HANDLE: Handle = Handle(0);
 
 /// What a scripted run gave.
 pub struct Run<T> {
@@ -210,9 +215,6 @@ pub struct Wire {
     layer: HttpLayer,
     buffers: ReadBuffers,
 }
-
-/// The handle every connection of a [`Wire`] gets.
-const HANDLE: Handle = Handle(0);
 
 impl Wire {
     /// A host handing `reads`, each a response's bytes, in order.

@@ -13,7 +13,7 @@
 //! # #[cfg(feature = "std")]
 //! # fn main() {
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     client::{IO, WebdavClient, std::WebdavClientStd},
 //!     rfc6352::card::multiget::carddav_card_multiget,
 //! };
 //! use url::Url;

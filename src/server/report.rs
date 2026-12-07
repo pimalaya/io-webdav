@@ -166,6 +166,23 @@ pub struct CaldavTimeRange {
     pub end: Option<String>,
 }
 
+impl CaldavTimeRange {
+    /// Reads a time-range or expand element, refusing one bounded neither
+    /// way.
+    pub(crate) fn from_node(node: &XmlNode<'_>) -> Result<Self, WebdavBodyParseError> {
+        let range = Self {
+            start: node.attr("start"),
+            end: node.attr("end"),
+        };
+
+        if range.start.is_none() && range.end.is_none() {
+            return Err(WebdavBodyParseError::Missing("time-range start or end"));
+        }
+
+        Ok(range)
+    }
+}
+
 /// An `addressbook-query` report (RFC 6352 §8.6).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CarddavAddressbookQueryParams {
@@ -201,23 +218,6 @@ pub enum WebdavSyncLevel {
     One,
     /// Every member, at any depth.
     Infinite,
-}
-
-impl CaldavTimeRange {
-    /// Reads a time-range or expand element, refusing one bounded neither
-    /// way.
-    pub(crate) fn from_node(node: &XmlNode<'_>) -> Result<Self, WebdavBodyParseError> {
-        let range = Self {
-            start: node.attr("start"),
-            end: node.attr("end"),
-        };
-
-        if range.start.is_none() && range.end.is_none() {
-            return Err(WebdavBodyParseError::Missing("time-range start or end"));
-        }
-
-        Ok(range)
-    }
 }
 
 /// Parses a `REPORT` request body (RFC 3253 §3.6).

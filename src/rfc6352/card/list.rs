@@ -12,7 +12,7 @@
 //! # #[cfg(feature = "std")]
 //! # fn main() {
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     client::{IO, WebdavClient, std::WebdavClientStd},
 //!     rfc6352::card::list::carddav_card_list,
 //! };
 //! use url::Url;
@@ -55,6 +55,13 @@ use crate::{
         filter::CarddavFilter,
     },
 };
+
+/// Local name of the precondition refusing a property, parameter or match
+/// type (RFC 6352 §8.6).
+const SUPPORTED_FILTER: &str = "supported-filter";
+
+/// Local name of the precondition refusing a collation (RFC 6352 §8.6).
+const SUPPORTED_COLLATION: &str = "supported-collation";
 
 /// Options for [`carddav_card_list`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -148,10 +155,3 @@ fn unsupported_filter(err: WebdavSendError) -> WebdavSendError {
 
     WebdavSendError::HttpStatus { status, body }
 }
-
-/// Local name of the precondition refusing a property, parameter or match
-/// type (RFC 6352 §8.6).
-const SUPPORTED_FILTER: &str = "supported-filter";
-
-/// Local name of the precondition refusing a collation (RFC 6352 §8.6).
-const SUPPORTED_COLLATION: &str = "supported-collation";

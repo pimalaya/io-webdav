@@ -8,7 +8,7 @@
 //! # #[cfg(feature = "std")]
 //! # fn main() {
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     client::{IO, WebdavClient, std::WebdavClientStd},
 //!     rfc4918::copy::webdav_copy,
 //! };
 //! use url::Url;

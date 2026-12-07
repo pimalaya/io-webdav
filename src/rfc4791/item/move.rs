@@ -18,7 +18,7 @@
 //! # #[cfg(feature = "std")]
 //! # fn main() {
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     client::{IO, WebdavClient, std::WebdavClientStd},
 //!     rfc4791::item::r#move::caldav_item_move,
 //! };
 //! use url::Url;

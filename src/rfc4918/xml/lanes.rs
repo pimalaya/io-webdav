@@ -47,6 +47,15 @@ use crate::rfc4918::xml::lanes::swar::{Bits, LANE_BITS, Vector, or};
 #[derive(Clone, Copy)]
 pub(crate) struct Lanes(Vector);
 
+impl BitOr for Lanes {
+    type Output = Self;
+
+    #[inline(always)]
+    fn bitor(self, other: Self) -> Self {
+        Self(or(self.0, other.0))
+    }
+}
+
 /// The lanes of a compare that hold, `LANE_BITS` bits each, lowest lane
 /// first.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -64,15 +73,6 @@ impl LaneMask {
     #[inline(always)]
     pub(crate) fn before(self, end: Self) -> Self {
         Self(self.0 & end.0.wrapping_sub(1) & !end.0)
-    }
-}
-
-impl BitOr for Lanes {
-    type Output = Self;
-
-    #[inline(always)]
-    fn bitor(self, other: Self) -> Self {
-        Self(or(self.0, other.0))
     }
 }
 

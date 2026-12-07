@@ -1,3 +1,5 @@
+//! # Current user principal
+//!
 //! Offline coverage of the current-user-principal discovery (RFC 5397), resumed
 //! against scripted HTTP response bytes.
 
@@ -5,7 +7,6 @@
 
 mod common;
 
-use common::*;
 use std::sync::OnceLock;
 
 use io_http::coroutine::HttpRedirectDecision;
@@ -14,6 +15,8 @@ use io_webdav::{
     rfc5397::current_user_principal::webdav_current_user_principal,
 };
 use url::Url;
+
+use crate::common::*;
 
 const UA: &str = "io-webdav/test";
 

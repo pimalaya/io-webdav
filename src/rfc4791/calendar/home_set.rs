@@ -17,7 +17,7 @@
 //! # #[cfg(feature = "std")]
 //! # fn main() {
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     client::{IO, WebdavClient, std::WebdavClientStd},
 //!     rfc4791::calendar::home_set::caldav_calendar_home_set,
 //! };
 //! use url::Url;

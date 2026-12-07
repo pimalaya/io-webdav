@@ -1,3 +1,5 @@
+//! # Collection enumerations
+//!
 //! Offline coverage of the collection enumerations (RFC 6578): the
 //! `sync-collection` REPORT and its `PROPFIND` fallback, resumed against
 //! scripted HTTP response bytes.
@@ -8,7 +10,6 @@ mod common;
 
 use std::{future::Future, sync::OnceLock};
 
-use common::*;
 use io_webdav::{
     rfc4918::{GETETAG, send::WebdavSendError},
     rfc6578::sync_collection::{
@@ -18,7 +19,19 @@ use io_webdav::{
 };
 use url::Url;
 
+use crate::common::*;
+
 const UA: &str = "io-webdav/test";
+
+/// The body a server implementing no `sync-collection` answers with: the RFC
+/// 3253 §3.6 precondition, wrapped in a 403, which is also the status of a
+/// genuine permission refusal.
+const REPORT_NOT_SUPPORTED: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:error xmlns:d="DAV:" xmlns:s="http://sabredav.org/ns">
+  <s:exception>Sabre\DAV\Exception\ReportNotSupported</s:exception>
+  <s:message/>
+  <d:supported-report/>
+</d:error>"#;
 
 /// The base URL the suite addresses, living as long as the coroutines
 /// borrowing it.
@@ -180,16 +193,6 @@ fn other_failures_pass_through_as_send_errors() {
         WebdavSyncCollectionError::Send(WebdavSendError::HttpStatus { status: 403, .. })
     ));
 }
-
-/// The body a server implementing no `sync-collection` answers with: the RFC
-/// 3253 §3.6 precondition, wrapped in a 403, which is also the status of a
-/// genuine permission refusal.
-const REPORT_NOT_SUPPORTED: &str = r#"<?xml version="1.0" encoding="utf-8"?>
-<d:error xmlns:d="DAV:" xmlns:s="http://sabredav.org/ns">
-  <s:exception>Sabre\DAV\Exception\ReportNotSupported</s:exception>
-  <s:message/>
-  <d:supported-report/>
-</d:error>"#;
 
 fn enumerate(
     token: Option<&str>,

@@ -1,3 +1,5 @@
+//! # Fastmail live suite
+//!
 //! End-to-end CalDAV + CardDAV tests against Fastmail.
 //!
 //! Fastmail exposes both protocols over HTTPS behind HTTP Basic auth; generate

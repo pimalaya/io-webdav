@@ -69,6 +69,162 @@ use url::Url;
 
 use crate::rfc4918::xml::{XmlEvent, XmlScanner, attr, decode_attr, decode_text, same_name};
 
+/// WebDAV namespace (RFC 4918), emitted with the `D` prefix the RFC examples
+/// use and assumed by the literal `D:` of the body generators.
+///
+/// Never the default namespace: strict servers (iCloud, Google) answer HTTP 400
+/// to a body mixing a prefixed CardDAV root with default-namespace DAV
+/// children, while the all-prefixed form passes everywhere.
+pub const DAV: WebdavNamespace = WebdavNamespace {
+    uri: "DAV:",
+    prefix: "D",
+};
+/// CalendarServer extension namespace (ctag), spoken by both CalDAV and CardDAV
+/// servers.
+pub const CALENDARSERVER: WebdavNamespace = WebdavNamespace {
+    uri: "http://calendarserver.org/ns/",
+    prefix: "CS",
+};
+
+/// Standard XML declaration prepended to every request body.
+pub const XML_DECL: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>";
+
+/// `DAV:displayname` (RFC 4918 §15.2).
+pub const DISPLAYNAME: WebdavProperty = WebdavProperty {
+    ns: DAV,
+    local: "displayname",
+};
+/// `DAV:resourcetype` (RFC 4918 §15.9).
+pub const RESOURCETYPE: WebdavProperty = WebdavProperty {
+    ns: DAV,
+    local: "resourcetype",
+};
+/// `DAV:getetag` (RFC 4918 §15.6).
+pub const GETETAG: WebdavProperty = WebdavProperty {
+    ns: DAV,
+    local: "getetag",
+};
+/// `DAV:sync-token` (RFC 6578 §4), the collection checkpoint property.
+pub const SYNC_TOKEN: WebdavProperty = WebdavProperty {
+    ns: DAV,
+    local: "sync-token",
+};
+/// `DAV:supported-report-set` (RFC 3253 §3.1.5), the reports a collection
+/// advertises.
+pub const SUPPORTED_REPORT_SET: WebdavProperty = WebdavProperty {
+    ns: DAV,
+    local: "supported-report-set",
+};
+/// `CS:getctag` (CalendarServer extension), bumped on every collection change.
+pub const GETCTAG: WebdavProperty = WebdavProperty {
+    ns: CALENDARSERVER,
+    local: "getctag",
+};
+
+/// Deepest element nesting [`parse_multistatus`] accepts.
+///
+/// RFC 4918 bodies nest about eight levels at most, the property values
+/// included; the bound keeps the parse linear and the recursive drop of
+/// [`WebdavPropChild`] off the end of the stack.
+pub const MULTISTATUS_MAX_DEPTH: usize = 64;
+
+/// `DAV:propertyupdate` PROPPATCH request root (RFC 4918 §9.2).
+const PROPERTYUPDATE: WebdavProperty = WebdavProperty {
+    ns: DAV,
+    local: "propertyupdate",
+};
+
+/// Maximum length of a summarised error body, in characters.
+const SUMMARY_LEN: usize = 200;
+
+/// A collection, item or card id refused before any request is built.
+///
+/// An empty id, or one holding an empty, `.` or `..` segment, would address
+/// the server root, the home set or a parent of either. Segments are split on
+/// `/` and `\` and compared percent-decoded, as URL parsers and servers do.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WebdavIdError(
+    /// The id as the caller gave it.
+    pub String,
+);
+
+impl fmt::Display for WebdavIdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let id = &self.0;
+        write!(
+            f,
+            "WebDAV id {id:?} is empty or holds an empty, . or .. segment"
+        )
+    }
+}
+
+impl core::error::Error for WebdavIdError {}
+
+/// Failure causes while parsing a multistatus body.
+///
+/// Its [`Display`](fmt::Display) and its [`Debug`](fmt::Debug) show the href
+/// of [`InvalidProps`](Self::InvalidProps) as [`WebdavMemberFailure`] does.
+#[derive(Clone, Eq, PartialEq)]
+pub enum WebdavMultistatusParseError {
+    /// The body nests elements deeper than the given depth.
+    TooDeep(usize),
+    /// The body is rooted at the given element, not at `multistatus`.
+    UnexpectedRoot(String),
+    /// The body is not one whole `multistatus` document: cut, malformed or
+    /// carrying on past its root, after the given count of responses.
+    Incomplete(usize),
+    /// The properties of a response do not fit the requested type.
+    InvalidProps {
+        /// The href of the response.
+        href: String,
+        /// Why the properties did not deserialize.
+        reason: String,
+    },
+}
+
+impl fmt::Debug for WebdavMultistatusParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooDeep(depth) => f.debug_tuple("TooDeep").field(depth).finish(),
+            Self::UnexpectedRoot(root) => f.debug_tuple("UnexpectedRoot").field(root).finish(),
+            Self::Incomplete(count) => f.debug_tuple("Incomplete").field(count).finish(),
+            Self::InvalidProps { href, reason } => f
+                .debug_struct("InvalidProps")
+                .field("href", &href_log(href))
+                .field("reason", reason)
+                .finish(),
+        }
+    }
+}
+
+impl fmt::Display for WebdavMultistatusParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooDeep(depth) => {
+                write!(f, "WebDAV multistatus nests elements deeper than {depth}")
+            }
+            Self::UnexpectedRoot(root) => {
+                write!(f, "WebDAV multistatus body is rooted at {root}")
+            }
+            Self::Incomplete(count) => {
+                write!(
+                    f,
+                    "WebDAV multistatus body is incomplete after {count} responses"
+                )
+            }
+            Self::InvalidProps { href, reason } => {
+                let href = href_log(href);
+                write!(
+                    f,
+                    "WebDAV multistatus response {href} has unreadable properties: {reason}"
+                )
+            }
+        }
+    }
+}
+
+impl core::error::Error for WebdavMultistatusParseError {}
+
 /// An XML namespace: its URI plus the prefix used when serializing request
 /// bodies.
 ///
@@ -116,6 +272,14 @@ impl IntoIterator for WebdavMultistatus {
     }
 }
 
+impl sealed::Sealed for WebdavMultistatus {}
+
+impl WebdavMultistatusParse for WebdavMultistatus {
+    fn parse(xml: &str) -> Result<Self, WebdavMultistatusParseError> {
+        parse_multistatus(xml)
+    }
+}
+
 /// A single `<response>` inside a [`WebdavMultistatus`]: its `href` plus the
 /// properties returned under 2xx `propstat`s.
 #[derive(Clone, Debug, Default)]
@@ -133,6 +297,59 @@ pub struct WebdavResponseEntry {
     /// request itself is a 207, and only the propstat says whether the property
     /// actually changed.
     pub failures: Vec<WebdavPropFailure>,
+}
+
+impl WebdavResponseEntry {
+    /// Returns the property matching `prop` (by local name), if present.
+    pub fn prop(&self, prop: WebdavProperty) -> Option<&WebdavPropItem> {
+        self.props.iter().find(|item| item.local == prop.local)
+    }
+
+    /// Returns `prop`'s trimmed text content when present and non-empty.
+    pub fn text(&self, prop: WebdavProperty) -> Option<&str> {
+        self.prop(prop)
+            .map(|item| item.text.trim())
+            .filter(|text| !text.is_empty())
+    }
+
+    /// Returns `true` when `<resourcetype>` lists `ty` as a child (e.g.
+    /// `<C:calendar/>`).
+    pub fn has_resource_type(&self, resourcetype: WebdavProperty, ty: WebdavProperty) -> bool {
+        self.prop(resourcetype)
+            .is_some_and(|item| item.children.iter().any(|child| child.local == ty.local))
+    }
+
+    /// Returns the local names of the reports the server advertises under
+    /// `<supported-report-set>` (RFC 3253 §3.1.5), e.g. `sync-collection`.
+    ///
+    /// The property nests each name three levels down: one `<supported-report>`
+    /// per report, each holding a `<report>` holding the report element itself.
+    pub fn supported_reports(&self) -> BTreeSet<String> {
+        let Some(item) = self.prop(SUPPORTED_REPORT_SET) else {
+            return BTreeSet::new();
+        };
+
+        item.children
+            .iter()
+            .flat_map(|supported| &supported.children)
+            .filter(|child| child.local == "report")
+            .flat_map(|report| &report.children)
+            .map(|report| report.local.clone())
+            .collect()
+    }
+
+    /// Returns the resource identifier: the last non-empty path segment of
+    /// [`href`](Self::href), read as [`id_from_location`] reads one.
+    pub fn id(&self) -> Cow<'_, str> {
+        let segment = self.href.trim_end_matches('/').rsplit('/').next();
+        segment_id(segment.unwrap_or(""))
+    }
+
+    /// Returns the id of the collection this entry lists under the home set
+    /// `home` (see [`collection_id`]).
+    pub fn collection_id(&self, home: &str) -> String {
+        collection_id(home, &self.href)
+    }
 }
 
 /// A property a server refused, and the status it refused it with.
@@ -197,59 +414,6 @@ pub(crate) fn href_log(href: &str) -> impl fmt::Display + fmt::Debug + '_ {
 #[cfg(not(feature = "client"))]
 pub(crate) fn href_log(href: &str) -> impl fmt::Display + fmt::Debug + '_ {
     href
-}
-
-impl WebdavResponseEntry {
-    /// Returns the property matching `prop` (by local name), if present.
-    pub fn prop(&self, prop: WebdavProperty) -> Option<&WebdavPropItem> {
-        self.props.iter().find(|item| item.local == prop.local)
-    }
-
-    /// Returns `prop`'s trimmed text content when present and non-empty.
-    pub fn text(&self, prop: WebdavProperty) -> Option<&str> {
-        self.prop(prop)
-            .map(|item| item.text.trim())
-            .filter(|text| !text.is_empty())
-    }
-
-    /// Returns `true` when `<resourcetype>` lists `ty` as a child (e.g.
-    /// `<C:calendar/>`).
-    pub fn has_resource_type(&self, resourcetype: WebdavProperty, ty: WebdavProperty) -> bool {
-        self.prop(resourcetype)
-            .is_some_and(|item| item.children.iter().any(|child| child.local == ty.local))
-    }
-
-    /// Returns the local names of the reports the server advertises under
-    /// `<supported-report-set>` (RFC 3253 §3.1.5), e.g. `sync-collection`.
-    ///
-    /// The property nests each name three levels down: one `<supported-report>`
-    /// per report, each holding a `<report>` holding the report element itself.
-    pub fn supported_reports(&self) -> BTreeSet<String> {
-        let Some(item) = self.prop(SUPPORTED_REPORT_SET) else {
-            return BTreeSet::new();
-        };
-
-        item.children
-            .iter()
-            .flat_map(|supported| &supported.children)
-            .filter(|child| child.local == "report")
-            .flat_map(|report| &report.children)
-            .map(|report| report.local.clone())
-            .collect()
-    }
-
-    /// Returns the resource identifier: the last non-empty path segment of
-    /// [`href`](Self::href), read as [`id_from_location`] reads one.
-    pub fn id(&self) -> Cow<'_, str> {
-        let segment = self.href.trim_end_matches('/').rsplit('/').next();
-        segment_id(segment.unwrap_or(""))
-    }
-
-    /// Returns the id of the collection this entry lists under the home set
-    /// `home` (see [`collection_id`]).
-    pub fn collection_id(&self, home: &str) -> String {
-        collection_id(home, &self.href)
-    }
 }
 
 /// Returns the id of the collection at `href` listed under the home set path
@@ -391,29 +555,6 @@ fn check_segments(id: &str, path: &str) -> Result<(), WebdavIdError> {
     Ok(())
 }
 
-/// A collection, item or card id refused before any request is built.
-///
-/// An empty id, or one holding an empty, `.` or `..` segment, would address
-/// the server root, the home set or a parent of either. Segments are split on
-/// `/` and `\` and compared percent-decoded, as URL parsers and servers do.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WebdavIdError(
-    /// The id as the caller gave it.
-    pub String,
-);
-
-impl fmt::Display for WebdavIdError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let id = &self.0;
-        write!(
-            f,
-            "WebDAV id {id:?} is empty or holds an empty, . or .. segment"
-        )
-    }
-}
-
-impl core::error::Error for WebdavIdError {}
-
 /// Returns the path of `href`, an absolute URL or a reference, without its
 /// query or fragment.
 pub(crate) fn href_path(href: &str) -> &str {
@@ -491,64 +632,6 @@ pub enum WebdavPropValue<'a> {
     /// well-formedness and its escaping.
     Raw(String),
 }
-
-/// WebDAV namespace (RFC 4918), emitted with the `D` prefix the RFC examples
-/// use and assumed by the literal `D:` of the body generators.
-///
-/// Never the default namespace: strict servers (iCloud, Google) answer HTTP 400
-/// to a body mixing a prefixed CardDAV root with default-namespace DAV
-/// children, while the all-prefixed form passes everywhere.
-pub const DAV: WebdavNamespace = WebdavNamespace {
-    uri: "DAV:",
-    prefix: "D",
-};
-/// CalendarServer extension namespace (ctag), spoken by both CalDAV and CardDAV
-/// servers.
-pub const CALENDARSERVER: WebdavNamespace = WebdavNamespace {
-    uri: "http://calendarserver.org/ns/",
-    prefix: "CS",
-};
-
-/// Standard XML declaration prepended to every request body.
-pub const XML_DECL: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>";
-
-/// `DAV:displayname` (RFC 4918 §15.2).
-pub const DISPLAYNAME: WebdavProperty = WebdavProperty {
-    ns: DAV,
-    local: "displayname",
-};
-/// `DAV:resourcetype` (RFC 4918 §15.9).
-pub const RESOURCETYPE: WebdavProperty = WebdavProperty {
-    ns: DAV,
-    local: "resourcetype",
-};
-/// `DAV:getetag` (RFC 4918 §15.6).
-pub const GETETAG: WebdavProperty = WebdavProperty {
-    ns: DAV,
-    local: "getetag",
-};
-/// `DAV:sync-token` (RFC 6578 §4), the collection checkpoint property.
-pub const SYNC_TOKEN: WebdavProperty = WebdavProperty {
-    ns: DAV,
-    local: "sync-token",
-};
-/// `DAV:supported-report-set` (RFC 3253 §3.1.5), the reports a collection
-/// advertises.
-pub const SUPPORTED_REPORT_SET: WebdavProperty = WebdavProperty {
-    ns: DAV,
-    local: "supported-report-set",
-};
-/// `CS:getctag` (CalendarServer extension), bumped on every collection change.
-pub const GETCTAG: WebdavProperty = WebdavProperty {
-    ns: CALENDARSERVER,
-    local: "getctag",
-};
-
-/// `DAV:propertyupdate` PROPPATCH request root (RFC 4918 §9.2).
-const PROPERTYUPDATE: WebdavProperty = WebdavProperty {
-    ns: DAV,
-    local: "propertyupdate",
-};
 
 /// Emits the `xmlns` declarations of the given namespaces, deduped by URI and
 /// in order. The empty-prefix namespace becomes the default namespace.
@@ -766,78 +849,6 @@ pub fn report_query_body(
     body.into_bytes()
 }
 
-/// Deepest element nesting [`parse_multistatus`] accepts.
-///
-/// RFC 4918 bodies nest about eight levels at most, the property values
-/// included; the bound keeps the parse linear and the recursive drop of
-/// [`WebdavPropChild`] off the end of the stack.
-pub const MULTISTATUS_MAX_DEPTH: usize = 64;
-
-/// Failure causes while parsing a multistatus body.
-///
-/// Its [`Display`](fmt::Display) and its [`Debug`](fmt::Debug) show the href
-/// of [`InvalidProps`](Self::InvalidProps) as [`WebdavMemberFailure`] does.
-#[derive(Clone, Eq, PartialEq)]
-pub enum WebdavMultistatusParseError {
-    /// The body nests elements deeper than the given depth.
-    TooDeep(usize),
-    /// The body is rooted at the given element, not at `multistatus`.
-    UnexpectedRoot(String),
-    /// The body is not one whole `multistatus` document: cut, malformed or
-    /// carrying on past its root, after the given count of responses.
-    Incomplete(usize),
-    /// The properties of a response do not fit the requested type.
-    InvalidProps {
-        /// The href of the response.
-        href: String,
-        /// Why the properties did not deserialize.
-        reason: String,
-    },
-}
-
-impl fmt::Debug for WebdavMultistatusParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooDeep(depth) => f.debug_tuple("TooDeep").field(depth).finish(),
-            Self::UnexpectedRoot(root) => f.debug_tuple("UnexpectedRoot").field(root).finish(),
-            Self::Incomplete(count) => f.debug_tuple("Incomplete").field(count).finish(),
-            Self::InvalidProps { href, reason } => f
-                .debug_struct("InvalidProps")
-                .field("href", &href_log(href))
-                .field("reason", reason)
-                .finish(),
-        }
-    }
-}
-
-impl fmt::Display for WebdavMultistatusParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooDeep(depth) => {
-                write!(f, "WebDAV multistatus nests elements deeper than {depth}")
-            }
-            Self::UnexpectedRoot(root) => {
-                write!(f, "WebDAV multistatus body is rooted at {root}")
-            }
-            Self::Incomplete(count) => {
-                write!(
-                    f,
-                    "WebDAV multistatus body is incomplete after {count} responses"
-                )
-            }
-            Self::InvalidProps { href, reason } => {
-                let href = href_log(href);
-                write!(
-                    f,
-                    "WebDAV multistatus response {href} has unreadable properties: {reason}"
-                )
-            }
-        }
-    }
-}
-
-impl core::error::Error for WebdavMultistatusParseError {}
-
 /// A representation [`webdav_propfind`](propfind::webdav_propfind) and
 /// [`webdav_report`](report::webdav_report) parse a multistatus body into.
 ///
@@ -846,14 +857,6 @@ impl core::error::Error for WebdavMultistatusParseError {}
 pub trait WebdavMultistatusParse: Sized + sealed::Sealed {
     /// Parses a `multistatus` body.
     fn parse(xml: &str) -> Result<Self, WebdavMultistatusParseError>;
-}
-
-impl sealed::Sealed for WebdavMultistatus {}
-
-impl WebdavMultistatusParse for WebdavMultistatus {
-    fn parse(xml: &str) -> Result<Self, WebdavMultistatusParseError> {
-        parse_multistatus(xml)
-    }
 }
 
 pub(crate) mod sealed {
@@ -947,14 +950,6 @@ pub(crate) struct WebdavReportSet {
     pub supported_report: Vec<WebdavSupportedReport>,
 }
 
-/// One `supported-report` of a [`WebdavReportSet`].
-#[cfg(feature = "client")]
-#[derive(Debug, Default, Deserialize)]
-pub(crate) struct WebdavSupportedReport {
-    #[serde(default)]
-    pub report: WebdavChildNames,
-}
-
 #[cfg(feature = "client")]
 impl WebdavReportSet {
     /// Returns the local names of the advertised reports.
@@ -964,6 +959,14 @@ impl WebdavReportSet {
             .flat_map(|supported| supported.report.0.into_keys())
             .collect()
     }
+}
+
+/// One `supported-report` of a [`WebdavReportSet`].
+#[cfg(feature = "client")]
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct WebdavSupportedReport {
+    #[serde(default)]
+    pub report: WebdavChildNames,
 }
 
 /// Returns `text` unless it is empty.
@@ -1363,9 +1366,6 @@ pub(crate) fn body_text(body: &[u8]) -> Cow<'_, str> {
         Err(_) => String::from_utf8_lossy(body),
     }
 }
-
-/// Maximum length of a summarised error body, in characters.
-const SUMMARY_LEN: usize = 200;
 
 /// Boils an error response body down to one readable line.
 ///

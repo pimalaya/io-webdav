@@ -1,3 +1,5 @@
+//! # Test helpers
+//!
 //! Shared helpers for the integration tests.
 //!
 //! The scripted hosts of [`script`] run the I/O-free coroutines of the
@@ -26,6 +28,13 @@ pub use self::script::*;
 /// The vocabulary token the tests run the coroutines with.
 pub const IO: Io<Http> = Io::new();
 
+/// A segment as servers serve it: an escaped space, a raw space, raw non-ASCII
+/// and an escaped slash.
+pub const SERVED_SEGMENTS: [&str; 4] = ["My%20Cal", "My Cal", "Réunion", "a%2Fb"];
+
+/// The ids of [`SERVED_SEGMENTS`], both spaces giving the same one.
+pub const SERVED_IDS: [&str; 4] = ["My Cal", "My Cal", "Réunion", "a%2Fb"];
+
 /// Serializes an HTTP/1.1 response: the given status line, the extra headers, a
 /// correct `Content-Length` and the body.
 pub fn http_response(status: &str, extra: &[(&str, &str)], body: &str) -> Vec<u8> {
@@ -41,13 +50,6 @@ pub fn http_response(status: &str, extra: &[(&str, &str)], body: &str) -> Vec<u8
 pub fn multistatus_response(xml: &str) -> Vec<u8> {
     http_response("207 Multi-Status", &[], xml)
 }
-
-/// A segment as servers serve it: an escaped space, a raw space, raw non-ASCII
-/// and an escaped slash.
-pub const SERVED_SEGMENTS: [&str; 4] = ["My%20Cal", "My Cal", "Réunion", "a%2Fb"];
-
-/// The ids of [`SERVED_SEGMENTS`], both spaces giving the same one.
-pub const SERVED_IDS: [&str; 4] = ["My Cal", "My Cal", "Réunion", "a%2Fb"];
 
 /// One `<response>` per [`SERVED_SEGMENTS`] entry, its href
 /// `{parent}{segment}{suffix}`, holding `body`.

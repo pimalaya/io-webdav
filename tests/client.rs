@@ -1,3 +1,5 @@
+//! # Client surfaces
+//!
 //! Offline coverage of the client surfaces: every method of the trait pair is
 //! run against canned HTTP responses, through io-http's layer over a scripted
 //! network host, plus local TCP listeners for the std client.
@@ -8,7 +10,6 @@ mod common;
 
 use std::{collections::VecDeque, future::Future};
 
-use common::*;
 use io_free::net::NetError;
 use io_http::{
     client::HttpClientError,
@@ -16,7 +17,7 @@ use io_http::{
     rfc9112::send::Http11SendError,
 };
 use io_webdav::{
-    client::{WebdavClient, WebdavClientAsync, WebdavClientError, WebdavContext},
+    client::{WebdavClient, WebdavClientAsync, WebdavContext, error::WebdavClientError},
     rfc4791::calendar::{CaldavCalendar, CaldavCalendarPatch},
     rfc4918::{
         RESOURCETYPE, WebdavIdError, WebdavMultistatus, encode_id,
@@ -32,61 +33,7 @@ use io_webdav::{
 use secrecy::SecretString;
 use url::Url;
 
-/// A client answering its requests through io-http's layer over a scripted
-/// network host, keeping the bytes written.
-struct Scripted {
-    wire: Wire,
-    context: WebdavContext,
-}
-
-impl WebdavClient for Scripted {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, WebdavClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        WebdavClientError: From<E>,
-    {
-        Ok(self.wire.run(coroutine)?)
-    }
-
-    fn context(&self) -> &WebdavContext {
-        &self.context
-    }
-
-    fn context_mut(&mut self) -> &mut WebdavContext {
-        &mut self.context
-    }
-}
-
-fn base() -> Url {
-    Url::parse("https://dav.example.org/").unwrap()
-}
-
-/// Client with nothing discovered, answering with `responses`.
-fn scripted(responses: impl IntoIterator<Item = Vec<u8>>) -> Scripted {
-    Scripted {
-        wire: Wire::new(responses),
-        context: WebdavContext::new(base(), None),
-    }
-}
-
-/// Client with the whole discovery state pre-cached, so each method consumes
-/// exactly one scripted response.
-fn discovered_client(responses: Vec<Vec<u8>>) -> Scripted {
-    let mut client = recording_client(responses);
-    let principal = Url::parse("https://dav.example.org/principals/alice/").unwrap();
-    client.context.principal_url = Some(principal);
-    client
-}
-
-/// Client with both home sets cached, answering with `responses`.
-fn recording_client(responses: Vec<Vec<u8>>) -> Scripted {
-    let mut client = scripted(responses);
-    let calendars = Url::parse("https://dav.example.org/dav/calendars/").unwrap();
-    let books = Url::parse("https://dav.example.org/dav/books/").unwrap();
-    client.context.calendar_home_set = Some(calendars);
-    client.context.addressbook_home_set = Some(books);
-    client
-}
+use crate::common::*;
 
 const PRINCIPAL_XML: &str = r#"<d:multistatus xmlns:d="DAV:">
   <d:response>
@@ -206,12 +153,86 @@ const SYNC_XML: &str = r#"<d:multistatus xmlns:d="DAV:">
   <d:sync-token>http://example.org/ns/sync/42</d:sync-token>
 </d:multistatus>"#;
 
+/// Collection ids addressing the server root, the home set or a parent.
+const CLIMBING_COLLECTION_IDS: &[&str] = &[
+    "", "/", "//", ".", "..", "./x", "a/../..", "a//b", "//x", "%2e%2E", "a\\..", "a%2F..",
+];
+
+/// Item and card ids addressing the collection itself or a parent.
+const CLIMBING_RESOURCE_IDS: &[&str] = &[
+    "",
+    "/",
+    ".",
+    "..",
+    "../x.ics",
+    "a/../../x.ics",
+    "x.ics/",
+    "%2E%2E",
+    "x\\..\\..",
+];
+
+/// A client answering its requests through io-http's layer over a scripted
+/// network host, keeping the bytes written.
+struct Scripted {
+    wire: Wire,
+    context: WebdavContext,
+}
+
+impl WebdavClient for Scripted {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, WebdavClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        WebdavClientError: From<E>,
+    {
+        Ok(self.wire.run(coroutine)?)
+    }
+
+    fn context(&self) -> &WebdavContext {
+        &self.context
+    }
+
+    fn context_mut(&mut self) -> &mut WebdavContext {
+        &mut self.context
+    }
+}
+
+fn base() -> Url {
+    Url::parse("https://dav.example.org/").unwrap()
+}
+
+/// Client with nothing discovered, answering with `responses`.
+fn scripted(responses: impl IntoIterator<Item = Vec<u8>>) -> Scripted {
+    Scripted {
+        wire: Wire::new(responses),
+        context: WebdavContext::new(base(), None),
+    }
+}
+
+/// Client with the whole discovery state pre-cached, so each method consumes
+/// exactly one scripted response.
+fn discovered_client(responses: Vec<Vec<u8>>) -> Scripted {
+    let mut client = recording_client(responses);
+    let principal = Url::parse("https://dav.example.org/principals/alice/").unwrap();
+    client.context.principal_url = Some(principal);
+    client
+}
+
+/// Client with both home sets cached, answering with `responses`.
+fn recording_client(responses: Vec<Vec<u8>>) -> Scripted {
+    let mut client = scripted(responses);
+    let calendars = Url::parse("https://dav.example.org/dav/calendars/").unwrap();
+    let books = Url::parse("https://dav.example.org/dav/books/").unwrap();
+    client.context.calendar_home_set = Some(calendars);
+    client.context.addressbook_home_set = Some(books);
+    client
+}
+
 // --- construction and options ---
 
 #[cfg(feature = "std")]
 #[test]
 fn new_applies_the_default_options() {
-    use io_webdav::client::WebdavClientStd;
+    use io_webdav::client::std::WebdavClientStd;
 
     let client = WebdavClientStd::new(base(), None, Default::default());
     assert!(client.context.user_agent.starts_with("io-webdav/"));
@@ -323,7 +344,7 @@ fn the_context_debug_redacts_urls_and_the_credential() {
 
     #[cfg(feature = "std")]
     {
-        use io_webdav::client::WebdavClientStd;
+        use io_webdav::client::std::WebdavClientStd;
 
         let client = WebdavClientStd::from_parts(context, Default::default());
         let debug = format!("{client:?}");
@@ -338,13 +359,13 @@ fn the_context_debug_redacts_urls_and_the_credential() {
 #[cfg(feature = "std")]
 #[test]
 fn std_client_offers_http11_unless_the_options_name_protocols() {
-    use io_webdav::client::{WebdavClientStd, WebdavClientStdOptions};
+    use io_webdav::client::std::{WebdavClientOptions, WebdavClientStd};
 
     let mut client = WebdavClientStd::new(base(), None, Default::default());
     assert_eq!(client.http().layer().alpn, ["http/1.1"]);
     assert_eq!(WebdavClientStd::default_alpn(), ["http/1.1"]);
 
-    let mut opts = WebdavClientStdOptions::default();
+    let mut opts = WebdavClientOptions::default();
     opts.tls.rustls.alpn = vec!["h2".to_string()];
     let mut client = WebdavClientStd::new(base(), None, opts);
     assert_eq!(client.http().layer().alpn, ["h2"]);
@@ -356,12 +377,12 @@ fn std_client_offers_http11_unless_the_options_name_protocols() {
 fn std_client_reads_with_a_deadline() {
     use std::time::Duration;
 
-    use io_webdav::client::{WebdavClientStd, WebdavClientStdOptions};
+    use io_webdav::client::std::{WebdavClientOptions, WebdavClientStd};
 
-    let opts = WebdavClientStdOptions::default();
+    let opts = WebdavClientOptions::default();
     assert_eq!(opts.read_timeout, Some(Duration::from_secs(60)));
 
-    let opts = WebdavClientStdOptions {
+    let opts = WebdavClientOptions {
         read_timeout: Some(Duration::from_secs(5)),
         ..Default::default()
     };
@@ -413,7 +434,7 @@ fn connect_rejects_unsupported_schemes() {
 fn connect_opens_plain_tcp_for_http() {
     use std::{io::Write, net::TcpListener};
 
-    use io_webdav::client::WebdavClientStd;
+    use io_webdav::client::std::WebdavClientStd;
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
     let port = listener.local_addr().unwrap().port();
@@ -443,7 +464,7 @@ fn connect_opens_plain_tcp_for_http() {
 fn connect_surfaces_tls_failures() {
     use std::net::TcpListener;
 
-    use io_webdav::client::WebdavClientStd;
+    use io_webdav::client::std::WebdavClientStd;
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
     let port = listener.local_addr().unwrap().port();
@@ -641,27 +662,6 @@ struct Deciding {
     context: WebdavContext,
 }
 
-impl WebdavClient for Deciding {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, WebdavClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        WebdavClientError: From<E>,
-    {
-        let replies = self.runs.pop_front().unwrap_or_default();
-        let run = script(coroutine, replies);
-        self.asked.extend(run.asked);
-        Ok(run.output?)
-    }
-
-    fn context(&self) -> &WebdavContext {
-        &self.context
-    }
-
-    fn context_mut(&mut self) -> &mut WebdavContext {
-        &mut self.context
-    }
-}
-
 impl Deciding {
     /// A client sending `t0ken`, answering its runs with `runs`.
     fn new(runs: impl IntoIterator<Item = Vec<HttpOutput<'static>>>) -> Self {
@@ -688,6 +688,27 @@ impl Deciding {
                 (request.url.to_string(), auth)
             })
             .collect()
+    }
+}
+
+impl WebdavClient for Deciding {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, WebdavClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        WebdavClientError: From<E>,
+    {
+        let replies = self.runs.pop_front().unwrap_or_default();
+        let run = script(coroutine, replies);
+        self.asked.extend(run.asked);
+        Ok(run.output?)
+    }
+
+    fn context(&self) -> &WebdavContext {
+        &self.context
+    }
+
+    fn context_mut(&mut self) -> &mut WebdavContext {
+        &mut self.context
     }
 }
 
@@ -1355,7 +1376,7 @@ fn read_request(stream: &mut std::net::TcpStream) -> String {
 fn a_connected_client_resends_a_request_after_the_server_closed() {
     use std::{io::Write, net::TcpListener};
 
-    use io_webdav::client::WebdavClientStd;
+    use io_webdav::client::std::WebdavClientStd;
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
     let port = listener.local_addr().unwrap().port();
@@ -1683,24 +1704,6 @@ fn move_item_addresses_both_calendars() {
         "\r\ndestination: https://dav.example.org/caldav/v2/team%40g/events/task-1.ics\r\n"
     ));
 }
-
-/// Collection ids addressing the server root, the home set or a parent.
-const CLIMBING_COLLECTION_IDS: &[&str] = &[
-    "", "/", "//", ".", "..", "./x", "a/../..", "a//b", "//x", "%2e%2E", "a\\..", "a%2F..",
-];
-
-/// Item and card ids addressing the collection itself or a parent.
-const CLIMBING_RESOURCE_IDS: &[&str] = &[
-    "",
-    "/",
-    ".",
-    "..",
-    "../x.ics",
-    "a/../../x.ics",
-    "x.ics/",
-    "%2E%2E",
-    "x\\..\\..",
-];
 
 #[test]
 fn a_collection_id_climbing_out_of_the_home_set_sends_nothing() {

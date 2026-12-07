@@ -31,63 +31,6 @@ use crate::{
     rfc6352::filter::CarddavFilter,
 };
 
-/// A CardDAV addressbook collection (RFC 6352 §5).
-#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
-pub struct CarddavAddressbook {
-    /// Addressbook identifier: the last non-empty path segment of the
-    /// addressbook collection URL when it is a direct child of the home set,
-    /// the URL's path otherwise, starting with a slash (see
-    /// [`collection_id`](crate::rfc4918::collection_id)).
-    pub id: String,
-    /// The `<href>` a listing served, percent-encoding kept: the key for a
-    /// store keeping the server's spelling, which [`id`](Self::id) may decode.
-    ///
-    /// A create addresses [`id`](Self::id) and ignores it.
-    #[serde(default)]
-    pub href: String,
-    /// Human-readable display name (DAV:displayname).
-    pub display_name: Option<String>,
-    /// Free-form description (RFC 6352 §6.2.1).
-    pub description: Option<String>,
-    /// Display color (custom inf-it.com extension, widely supported by CardDAV
-    /// clients).
-    pub color: Option<String>,
-    /// Collection change tag (CalendarServer ctag extension), bumped on every
-    /// change to the addressbook.
-    pub ctag: Option<String>,
-    /// Collection sync token (RFC 6578 §4), the checkpoint fed back to a
-    /// `sync-collection` REPORT.
-    pub sync_token: Option<String>,
-    /// Reports the server advertises for this collection (RFC 3253 §3.1.5),
-    /// e.g. `sync-collection`, `addressbook-query`, `addressbook-multiget`.
-    ///
-    /// RFC 6578 is an extension: a collection whose set holds no
-    /// `sync-collection` is enumerated with
-    /// [`WebdavSyncCollectionOptions::fallback`] instead, without paying a
-    /// failed REPORT first.
-    ///
-    /// [`WebdavSyncCollectionOptions::fallback`]: crate::rfc6578::sync_collection::WebdavSyncCollectionOptions::fallback
-    pub supported_reports: BTreeSet<String>,
-}
-
-/// A partial update over a [`CarddavAddressbook`]'s properties.
-///
-/// Each property is doubly optional, which a flat [`CarddavAddressbook`] cannot
-/// express: [`None`] leaves the property alone, `Some(None)` removes it
-/// (`DAV:remove`, RFC 4918 §9.2) and `Some(Some(value))` sets it (`DAV:set`).
-#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
-pub struct CarddavAddressbookPatch {
-    /// Identifier of the addressbook to patch, as
-    /// [`CarddavAddressbook::id`] carries it.
-    pub id: String,
-    /// New human-readable display name (DAV:displayname).
-    pub display_name: Option<Option<String>>,
-    /// New free-form description (RFC 6352 §6.2.1).
-    pub description: Option<Option<String>>,
-    /// New display color (custom inf-it.com extension).
-    pub color: Option<Option<String>>,
-}
-
 /// CardDAV namespace (RFC 6352 §4).
 pub const CARDDAV: WebdavNamespace = WebdavNamespace {
     uri: "urn:ietf:params:xml:ns:carddav",
@@ -145,6 +88,63 @@ pub const LIST_PROPS: &[WebdavProperty] = &[
     SYNC_TOKEN,
     SUPPORTED_REPORT_SET,
 ];
+
+/// A CardDAV addressbook collection (RFC 6352 §5).
+#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
+pub struct CarddavAddressbook {
+    /// Addressbook identifier: the last non-empty path segment of the
+    /// addressbook collection URL when it is a direct child of the home set,
+    /// the URL's path otherwise, starting with a slash (see
+    /// [`collection_id`](crate::rfc4918::collection_id)).
+    pub id: String,
+    /// The `<href>` a listing served, percent-encoding kept: the key for a
+    /// store keeping the server's spelling, which [`id`](Self::id) may decode.
+    ///
+    /// A create addresses [`id`](Self::id) and ignores it.
+    #[serde(default)]
+    pub href: String,
+    /// Human-readable display name (DAV:displayname).
+    pub display_name: Option<String>,
+    /// Free-form description (RFC 6352 §6.2.1).
+    pub description: Option<String>,
+    /// Display color (custom inf-it.com extension, widely supported by CardDAV
+    /// clients).
+    pub color: Option<String>,
+    /// Collection change tag (CalendarServer ctag extension), bumped on every
+    /// change to the addressbook.
+    pub ctag: Option<String>,
+    /// Collection sync token (RFC 6578 §4), the checkpoint fed back to a
+    /// `sync-collection` REPORT.
+    pub sync_token: Option<String>,
+    /// Reports the server advertises for this collection (RFC 3253 §3.1.5),
+    /// e.g. `sync-collection`, `addressbook-query`, `addressbook-multiget`.
+    ///
+    /// RFC 6578 is an extension: a collection whose set holds no
+    /// `sync-collection` is enumerated with
+    /// [`WebdavSyncCollectionOptions::fallback`] instead, without paying a
+    /// failed REPORT first.
+    ///
+    /// [`WebdavSyncCollectionOptions::fallback`]: crate::rfc6578::sync_collection::WebdavSyncCollectionOptions::fallback
+    pub supported_reports: BTreeSet<String>,
+}
+
+/// A partial update over a [`CarddavAddressbook`]'s properties.
+///
+/// Each property is doubly optional, which a flat [`CarddavAddressbook`] cannot
+/// express: [`None`] leaves the property alone, `Some(None)` removes it
+/// (`DAV:remove`, RFC 4918 §9.2) and `Some(Some(value))` sets it (`DAV:set`).
+#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
+pub struct CarddavAddressbookPatch {
+    /// Identifier of the addressbook to patch, as
+    /// [`CarddavAddressbook::id`] carries it.
+    pub id: String,
+    /// New human-readable display name (DAV:displayname).
+    pub display_name: Option<Option<String>>,
+    /// New free-form description (RFC 6352 §6.2.1).
+    pub description: Option<Option<String>>,
+    /// New display color (custom inf-it.com extension).
+    pub color: Option<Option<String>>,
+}
 
 /// Joins a home-set path with an addressbook id into a collection path
 /// (trailing slash included); an id starting with a slash is the path itself

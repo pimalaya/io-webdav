@@ -1,52 +1,42 @@
-//! # WebDAV client surfaces
+//! # WebDAV client
 //!
-//! Two traits and one implementation of them. [`WebdavClient`] and
-//! [`WebdavClientAsync`] carry the method surface (`client` feature, no std):
-//! implement `run`, which pumps a coroutine over io-http's [`Http`]
-//! vocabulary against a transport, and the accessors to the
-//! [`WebdavContext`], and inherit every method. `WebdavClientStd` (`std`
-//! feature) is the opinionated blocking implementation: io-http's
-//! `HttpClientStd`, an `HttpLayer` keeping one connection per origin over
-//! pimalaya-stream's `NetHost`.
+//! The client traits [`WebdavClient`] and [`WebdavClientAsync`]: implement
+//! `run`, pumping a coroutine over io-http's [`Http`], and the accessors to
+//! the [`WebdavContext`], and inherit every method.
+//!
+//! [`WebdavClientStd`] (`std`) implements them over io-http's
+//! `HttpClientStd`, one connection per origin on pimalaya-stream's `NetHost`.
+//! Every method fails with [`WebdavClientError`].
 //!
 //! The context holds the [`WebdavContext::base_url`] every request path
-//! resolves against, the DAV context root resolved upstream by
-//! io-pim-discovery, the `User-Agent`, the credential, and the discovery
-//! caches. Discovery flows top-down from the base URL:
-//! [`WebdavClient::current_user_principal`] resolves the principal URL, then
-//! [`WebdavClient::calendar_home_set`] and
-//! [`WebdavClient::addressbook_home_set`] resolve the per-RFC home set. Each
-//! step caches its result and resolves the previous one when it is not
-//! cached, and a method needing a home set that was never resolved fails with
-//! [`WebdavClientError::MissingCalendarHomeSet`] or
-//! [`WebdavClientError::MissingAddressbookHomeSet`].
+//! resolves against (the DAV context root io-pim-discovery found), the
+//! `User-Agent`, the credential and the discovery caches.
 //!
-//! Listing a home set caches one more thing beside those: the reports each
-//! collection advertises (RFC 3253 §3.1.5), in
-//! [`WebdavContext::calendar_reports`] and
-//! [`WebdavContext::addressbook_reports`]. A collection whose set holds no
-//! `sync-collection` is enumerated with the `PROPFIND` fallback, and the
-//! cache is what tells so before the REPORT is sent rather than after it
-//! fails.
+//! Discovery flows top-down, each step caching its result and resolving the
+//! previous one if needed: [`WebdavClient::current_user_principal`], then
+//! the home sets. A method needing one never resolved fails with
+//! [`WebdavClientError::MissingCalendarHomeSet`] or its addressbook twin.
 //!
-//! Every collection, item and card id a method takes is checked before any
-//! request is asked ([`check_collection_id`], [`check_resource_id`]), and a
-//! refused one fails with [`WebdavClientError::InvalidId`].
+//! A home set listing also caches the reports each collection advertises
+//! (RFC 3253 §3.1.5), [`WebdavContext::calendar_reports`] and
+//! [`WebdavContext::addressbook_reports`]: one without `sync-collection` is
+//! enumerated with the `PROPFIND` fallback, known before any REPORT fails.
 //!
-//! A coroutine the client has no method for runs through
+//! Every collection, item and card id is checked before any request
+//! ([`check_collection_id`], [`check_resource_id`]); a refused one fails with
+//! [`WebdavClientError::InvalidId`]. Any other coroutine runs through
 //! [`WebdavClient::run`].
 //!
 //! The crate picks no TLS provider: the application enables one on
-//! pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`), and feature
-//! unification hands it to the host. Without one, an `https` request fails at
-//! its connection.
+//! pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`). Without one,
+//! an `https` request fails at its connection.
 //!
 //! # Example
 //!
 //! ```rust,no_run
 //! # #[cfg(feature = "std")]
 //! # fn main() {
-//! use io_webdav::client::{WebdavClient, WebdavClientStd};
+//! use io_webdav::client::{WebdavClient, std::WebdavClientStd};
 //! use secrecy::SecretString;
 //! use url::Url;
 //!
@@ -64,31 +54,29 @@
 //! # #[cfg(not(feature = "std"))]
 //! # fn main() {}
 //! ```
+//!
+//! [`WebdavClientStd`]: crate::client::std::WebdavClientStd
 
+pub mod error;
 #[cfg(feature = "std")]
-use core::time::Duration;
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub mod std;
+
 use core::{fmt, future::Future};
 
 use alloc::{
-    boxed::Box,
     collections::{BTreeMap, BTreeSet},
     string::{String, ToString},
     vec::Vec,
 };
 
 use io_free::io::Io;
-#[cfg(feature = "std")]
-use io_http::client::{HTTP_READ_TIMEOUT, HttpClient, HttpClientError, HttpClientStd};
-use io_http::{
-    coroutine::{Http, HttpSendError, http_send_error},
-    rfc3986::redact::HttpUrlLog,
-};
-#[cfg(feature = "std")]
-use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
+use io_http::{coroutine::Http, rfc3986::redact::HttpUrlLog};
 use secrecy::SecretString;
 use url::Url;
 
 use crate::{
+    client::error::WebdavClientError,
     rfc4791::{
         calendar::{
             CaldavCalendar, CaldavCalendarPatch, create::caldav_calendar_create,
@@ -107,11 +95,8 @@ use crate::{
         },
     },
     rfc4918::{
-        GETETAG, WebdavIdError, WebdavPropFailure, check_collection_id, check_resource_id,
-        collection_path,
-        follow_redirects::{WebdavFollowRedirectsError, WebdavFollowRedirectsOk},
-        proppatch::WebdavProppatchOk,
-        send::WebdavSendError,
+        GETETAG, WebdavPropFailure, check_collection_id, check_resource_id, collection_path,
+        follow_redirects::WebdavFollowRedirectsOk, proppatch::WebdavProppatchOk,
     },
     rfc5397::current_user_principal::webdav_current_user_principal,
     rfc6352::{
@@ -131,8 +116,7 @@ use crate::{
         },
     },
     rfc6578::sync_collection::{
-        WebdavSyncCollectionError, WebdavSyncCollectionOptions, WebdavSyncDelta,
-        webdav_sync_collection,
+        WebdavSyncCollectionOptions, WebdavSyncDelta, webdav_sync_collection,
     },
 };
 
@@ -209,213 +193,6 @@ impl fmt::Debug for WebdavContext {
 /// An optional URL, shown as io-http's [`HttpUrlLog`] does.
 fn url_log(url: &Option<Url>) -> Option<HttpUrlLog<'_>> {
     url.as_ref().map(|url| HttpUrlLog(url.as_str()))
-}
-
-/// Errors returned by the client surfaces.
-///
-/// Its [`Debug`](fmt::Debug) shows the URL of a relocated discovery as its
-/// [`Display`](fmt::Display) does, through io-http's [`HttpUrlLog`].
-pub enum WebdavClientError {
-    /// A WebDAV request failed.
-    Send(WebdavSendError),
-    /// A discovery request failed.
-    WebdavFollowRedirects(WebdavFollowRedirectsError),
-    /// A collection enumeration failed.
-    WebdavSyncCollection(WebdavSyncCollectionError),
-    /// An id was refused before any request was asked: it would address
-    /// another resource than the one meant.
-    InvalidId(WebdavIdError),
-    /// The client has no principal URL yet; `current_user_principal` must run
-    /// first.
-    MissingPrincipal,
-    /// The client has no calendar home-set yet; `calendar_home_set` must run
-    /// first.
-    MissingCalendarHomeSet,
-    /// The client has no addressbook home-set yet; `addressbook_home_set` must
-    /// run first.
-    MissingAddressbookHomeSet,
-    /// A discovery request ended on another origin than the base URL, its
-    /// host having followed a redirect there: this URL, where it ended.
-    ///
-    /// The client addresses every path it discovers on its base URL, so it
-    /// goes no further, neither there nor back to the old origin. A caller
-    /// accepting the move builds a new client with this URL as its base URL,
-    /// which sends that origin the credential: the decision to trust it is
-    /// the caller's, as for any base URL.
-    DiscoveryRelocated(Url),
-    /// The server refused one or more properties of a `PROPPATCH` (RFC 4918
-    /// §9.2). The request itself succeeded: a `PROPPATCH` answers 207 whatever
-    /// it decided, so only the multistatus tells whether anything changed.
-    PropertiesRejected(Vec<WebdavPropFailure>),
-    /// The server answered a `PROPPATCH` without mentioning the properties it
-    /// was asked to change. RFC 4918 §9.2.1 wants a propstat for each of them,
-    /// so a silent response is a change that did not happen: iCloud answers
-    /// this way for a collection it does not have.
-    PropertiesIgnored(Vec<String>),
-    /// The implementor's own transport failed.
-    ///
-    /// `WebdavClientStd` answers its network failures to the coroutine, so
-    /// they come back in its error; this variant is for failures outside any
-    /// coroutine, such as a JNI upcall or a runtime-specific socket error.
-    Transport(Box<dyn core::error::Error + Send + Sync>),
-}
-
-impl fmt::Debug for WebdavClientError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(err) => f.debug_tuple("Send").field(err).finish(),
-            Self::WebdavFollowRedirects(err) => {
-                f.debug_tuple("WebdavFollowRedirects").field(err).finish()
-            }
-            Self::WebdavSyncCollection(err) => {
-                f.debug_tuple("WebdavSyncCollection").field(err).finish()
-            }
-            Self::InvalidId(err) => f.debug_tuple("InvalidId").field(err).finish(),
-            Self::MissingPrincipal => f.write_str("MissingPrincipal"),
-            Self::MissingCalendarHomeSet => f.write_str("MissingCalendarHomeSet"),
-            Self::MissingAddressbookHomeSet => f.write_str("MissingAddressbookHomeSet"),
-            Self::DiscoveryRelocated(url) => f
-                .debug_tuple("DiscoveryRelocated")
-                .field(&HttpUrlLog(url.as_str()))
-                .finish(),
-            Self::PropertiesRejected(failures) => {
-                f.debug_tuple("PropertiesRejected").field(failures).finish()
-            }
-            Self::PropertiesIgnored(names) => {
-                f.debug_tuple("PropertiesIgnored").field(names).finish()
-            }
-            Self::Transport(err) => f.debug_tuple("Transport").field(err).finish(),
-        }
-    }
-}
-
-impl WebdavClientError {
-    /// Whether the server said it does not implement the report, as opposed to
-    /// refusing this particular request.
-    ///
-    /// A REPORT reaches the caller through two error paths, the enumeration
-    /// nesting its send one level deeper than a plain request, so a consumer
-    /// matching a single variant misses half of them.
-    pub fn is_unsupported_report(&self) -> bool {
-        matches!(
-            self,
-            Self::Send(WebdavSendError::UnsupportedReport { .. })
-                | Self::WebdavSyncCollection(WebdavSyncCollectionError::UnsupportedReport)
-        )
-    }
-
-    /// Whether the server refused the write because the collection already
-    /// holds a resource carrying that `UID`, as opposed to refusing it for any
-    /// of the other conflicts a write meets.
-    ///
-    /// A PUT follows no redirects, so the one variant is every way the
-    /// refusal arrives. It is named on the RFC 4791 §5.3.2 and RFC 6352
-    /// §6.3.2 precondition, or the RFC 6638 one widening it to every calendar
-    /// of the user, rather than on the status wrapping it.
-    pub fn is_duplicate_uid(&self) -> bool {
-        matches!(self, Self::Send(WebdavSendError::DuplicateUid { .. }))
-    }
-
-    /// The HTTP exchange failure this error comes from, if any, whatever the
-    /// method: the connection could not be opened ([`HttpSendError::Connect`],
-    /// no byte of the request written), was lost or interrupted once the
-    /// exchange started ([`HttpSendError::Net`]), or the response could not
-    /// be read ([`HttpSendError::Send`]).
-    ///
-    /// `None` for a failure of WebDAV's own: a status, a multistatus that
-    /// does not parse, a refused id, a missing home set; and `None` for a
-    /// request refused before any byte of it was sent
-    /// ([`HttpSendError::is_refused`]), which fails the same way when sent
-    /// again.
-    ///
-    /// It walks the source chain with io-http's [`http_send_error`], so that
-    /// a caller tells a network failure from a refusal without matching every
-    /// method's error.
-    pub fn http_send_error(&self) -> Option<&HttpSendError> {
-        match self {
-            Self::Transport(err) => http_send_error(err.as_ref()),
-            err => http_send_error(err),
-        }
-    }
-}
-
-/// Renders refused properties as `name (status), name (status)`.
-fn join_failures(failures: &[WebdavPropFailure]) -> String {
-    failures
-        .iter()
-        .map(WebdavPropFailure::to_string)
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-impl fmt::Display for WebdavClientError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(err) => fmt::Display::fmt(err, f),
-            Self::WebdavFollowRedirects(err) => fmt::Display::fmt(err, f),
-            Self::WebdavSyncCollection(err) => fmt::Display::fmt(err, f),
-            Self::InvalidId(err) => fmt::Display::fmt(err, f),
-            Self::MissingPrincipal => f.write_str(
-                "WebDAV client missing principal URL; call `current_user_principal` first",
-            ),
-            Self::MissingCalendarHomeSet => f.write_str(
-                "WebDAV client missing calendar home-set; call `calendar_home_set` first",
-            ),
-            Self::MissingAddressbookHomeSet => f.write_str(
-                "WebDAV client missing addressbook home-set; call `addressbook_home_set` first",
-            ),
-            Self::DiscoveryRelocated(url) => {
-                let url = HttpUrlLog(url.as_str());
-                write!(f, "WebDAV discovery ended on another origin, at {url}")
-            }
-            Self::PropertiesRejected(failures) => {
-                let failures = join_failures(failures);
-                write!(f, "WebDAV server rejected the property update: {failures}")
-            }
-            Self::PropertiesIgnored(names) => {
-                let names = names.join(", ");
-                write!(f, "WebDAV server ignored the property update: {names}")
-            }
-            Self::Transport(err) => fmt::Display::fmt(err, f),
-        }
-    }
-}
-
-impl core::error::Error for WebdavClientError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Send(err) => core::error::Error::source(err),
-            Self::WebdavFollowRedirects(err) => core::error::Error::source(err),
-            Self::WebdavSyncCollection(err) => core::error::Error::source(err),
-            Self::InvalidId(err) => core::error::Error::source(err),
-            Self::Transport(err) => err.as_ref().source(),
-            _ => None,
-        }
-    }
-}
-
-impl From<WebdavSendError> for WebdavClientError {
-    fn from(err: WebdavSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
-impl From<WebdavFollowRedirectsError> for WebdavClientError {
-    fn from(err: WebdavFollowRedirectsError) -> Self {
-        Self::WebdavFollowRedirects(err)
-    }
-}
-
-impl From<WebdavSyncCollectionError> for WebdavClientError {
-    fn from(err: WebdavSyncCollectionError) -> Self {
-        Self::WebdavSyncCollection(err)
-    }
-}
-
-impl From<WebdavIdError> for WebdavClientError {
-    fn from(err: WebdavIdError) -> Self {
-        Self::InvalidId(err)
-    }
 }
 
 /// Turns a `PROPPATCH` outcome into a result: a property the server refused
@@ -1217,142 +994,5 @@ webdav_client_methods! {
         }
         |base, auth, ua| carddav_card_delete(IO, base, auth, ua, &path, card_id, if_match)
         => |_client, _out| { Ok(()) }
-    }
-}
-
-/// Optional settings for [`WebdavClientStd`].
-///
-/// The default uses the TLS backend default, resolves the proxy from the
-/// environment and waits [`HTTP_READ_TIMEOUT`] for a read.
-#[cfg(feature = "std")]
-#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-#[derive(Clone, Debug)]
-pub struct WebdavClientStdOptions {
-    /// How `https` connections are secured. A non-empty `tls.rustls.alpn`
-    /// replaces the ALPN protocols offered; empty, the default, offers
-    /// [`WebdavClientStd::default_alpn`] (`http/1.1`).
-    pub tls: Tls,
-    /// How the connections reach the server: [`Proxy::System`] resolves it
-    /// from the environment, [`Proxy::None`] connects directly.
-    pub proxy: Proxy,
-    /// How long a read waits for the server, `None` waiting for ever. It
-    /// bounds the connect, the TLS handshake and each write too.
-    ///
-    /// Defaults to [`HTTP_READ_TIMEOUT`] (60 s): a server gone silent fails
-    /// the request as lost rather than blocking it.
-    pub read_timeout: Option<Duration>,
-}
-
-#[cfg(feature = "std")]
-impl Default for WebdavClientStdOptions {
-    fn default() -> Self {
-        Self {
-            tls: Tls::default(),
-            proxy: Proxy::default(),
-            read_timeout: Some(HTTP_READ_TIMEOUT),
-        }
-    }
-}
-
-/// Std-blocking WebDAV client: io-http's [`HttpClientStd`], keeping one
-/// connection per origin, plus the [`WebdavContext`].
-///
-/// Nothing is sent until the first method runs: the connections open as the
-/// requests need them, and a connection the server closed is reopened by the
-/// layer. A request lost on it before any byte of its response is sent again
-/// once when its method is safe (`GET`, `HEAD`, `OPTIONS`, `TRACE`,
-/// `PROPFIND`, `REPORT`).
-///
-/// A write (`PUT`, `DELETE`, `PROPPATCH`, `MKCOL`, `MKCALENDAR`, `COPY`,
-/// `MOVE`) lost that way is written once and fails with the network error
-/// that lost it, which [`WebdavClientError::http_send_error`] finds. Its first
-/// attempt may have landed: read the resource again before sending it again,
-/// since a create sent with `If-None-Match: *` or an update gated on
-/// `if_match` would then fail with a 412, a delete with a 404.
-#[cfg(feature = "std")]
-#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-pub struct WebdavClientStd {
-    http: HttpClientStd,
-    /// What the requests address: the base URL, the `User-Agent`, the
-    /// credential and the discovery caches.
-    pub context: WebdavContext,
-}
-
-#[cfg(feature = "std")]
-impl WebdavClient for WebdavClientStd {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, WebdavClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        WebdavClientError: From<E>,
-    {
-        let coroutine = async { Ok::<_, HttpClientError>(coroutine.await) };
-
-        match self.http.run(coroutine) {
-            Ok(output) => Ok(output?),
-            Err(err) => Err(WebdavClientError::Transport(Box::new(err))),
-        }
-    }
-
-    fn context(&self) -> &WebdavContext {
-        &self.context
-    }
-
-    fn context_mut(&mut self) -> &mut WebdavContext {
-        &mut self.context
-    }
-}
-
-#[cfg(feature = "std")]
-impl WebdavClientStd {
-    /// Builds a client addressing `base_url`, the DAV context root, sending
-    /// `http_auth`, the whole `Authorization` header value, with every
-    /// request when given. Its connections open with the TLS and the proxy of
-    /// `opts` as the requests need them: nothing is sent yet.
-    pub fn new(
-        base_url: Url,
-        http_auth: Option<SecretString>,
-        opts: WebdavClientStdOptions,
-    ) -> Self {
-        Self::from_parts(WebdavContext::new(base_url, http_auth), opts)
-    }
-
-    /// Builds a client around a context already in hand, its discovery state
-    /// included, skipping every discovery step it caches.
-    pub fn from_parts(context: WebdavContext, opts: WebdavClientStdOptions) -> Self {
-        let WebdavClientStdOptions {
-            tls,
-            proxy,
-            read_timeout,
-        } = opts;
-
-        let alpn = tls.rustls.alpn.clone();
-        let mut http = HttpClientStd::new(NetHost::new(tls, proxy));
-        http.read_timeout = read_timeout;
-
-        if !alpn.is_empty() {
-            http.layer().alpn = alpn;
-        }
-
-        Self { http, context }
-    }
-
-    /// Default ALPN list for WebDAV TLS handshakes: `["http/1.1"]`.
-    pub fn default_alpn() -> Vec<String> {
-        HttpClientStd::default_alpn()
-    }
-
-    /// The HTTP client answering the requests: its layer (ALPN, head limit,
-    /// probe) and its read timeout are the WebDAV client's.
-    pub fn http(&mut self) -> &mut HttpClientStd {
-        &mut self.http
-    }
-}
-
-#[cfg(feature = "std")]
-impl fmt::Debug for WebdavClientStd {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WebdavClientStd")
-            .field("context", &self.context)
-            .finish_non_exhaustive()
     }
 }

@@ -35,7 +35,7 @@
 //! # #[cfg(feature = "std")]
 //! # fn main() {
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     client::{IO, WebdavClient, std::WebdavClientStd},
 //!     rfc4918::GETETAG,
 //!     rfc6578::sync_collection::webdav_sync_collection,
 //! };
@@ -90,37 +90,8 @@ pub const SYNC_COLLECTION: WebdavProperty = WebdavProperty {
     local: "sync-collection",
 };
 
-/// Delta returned by a `sync-collection` REPORT.
-#[derive(Clone, Debug, Default)]
-pub struct WebdavSyncDelta {
-    /// Members created or updated since the request token.
-    pub changed: Vec<WebdavSyncChange>,
-    /// Hrefs of the members removed since the request token (404 response-level
-    /// status, RFC 6578 §3.4).
-    pub vanished: Vec<String>,
-    /// The next checkpoint token, fed back to the following sync.
-    pub sync_token: Option<String>,
-    /// Whether the server truncated the result set with a 507 row (RFC 6578
-    /// §3.6), leaving the consumer to run the report again from
-    /// [`sync_token`](Self::sync_token) to drain the rest.
-    pub truncated: bool,
-    /// The member rows the server answered with another non-2xx status than
-    /// 404 and 507 (a 403, a 5xx), in the order met.
-    ///
-    /// Such a member is neither changed nor removed: its state is unknown, so
-    /// a consumer reading the delta as a full listing reads it as incomplete
-    /// and infers no removal from what it lacks.
-    pub unreadable: Vec<WebdavUnreadableEntry>,
-}
-
-/// A changed member reported by a `sync-collection` REPORT.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct WebdavSyncChange {
-    /// The member `<href>`, as returned by the server.
-    pub href: String,
-    /// Entity tag (RFC 9110 §8.8.3), without surrounding quotes.
-    pub etag: Option<String>,
-}
+/// Local name of the precondition refusing a sync token (RFC 6578 §3.2).
+const VALID_SYNC_TOKEN: &str = "valid-sync-token";
 
 /// Failure causes during a collection enumeration.
 #[derive(Debug)]
@@ -162,6 +133,38 @@ impl From<WebdavSendError> for WebdavSyncCollectionError {
     fn from(err: WebdavSendError) -> Self {
         Self::Send(err)
     }
+}
+
+/// Delta returned by a `sync-collection` REPORT.
+#[derive(Clone, Debug, Default)]
+pub struct WebdavSyncDelta {
+    /// Members created or updated since the request token.
+    pub changed: Vec<WebdavSyncChange>,
+    /// Hrefs of the members removed since the request token (404 response-level
+    /// status, RFC 6578 §3.4).
+    pub vanished: Vec<String>,
+    /// The next checkpoint token, fed back to the following sync.
+    pub sync_token: Option<String>,
+    /// Whether the server truncated the result set with a 507 row (RFC 6578
+    /// §3.6), leaving the consumer to run the report again from
+    /// [`sync_token`](Self::sync_token) to drain the rest.
+    pub truncated: bool,
+    /// The member rows the server answered with another non-2xx status than
+    /// 404 and 507 (a 403, a 5xx), in the order met.
+    ///
+    /// Such a member is neither changed nor removed: its state is unknown, so
+    /// a consumer reading the delta as a full listing reads it as incomplete
+    /// and infers no removal from what it lacks.
+    pub unreadable: Vec<WebdavUnreadableEntry>,
+}
+
+/// A changed member reported by a `sync-collection` REPORT.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct WebdavSyncChange {
+    /// The member `<href>`, as returned by the server.
+    pub href: String,
+    /// Entity tag (RFC 9110 §8.8.3), without surrounding quotes.
+    pub etag: Option<String>,
 }
 
 /// Options for [`webdav_sync_collection`].
@@ -309,9 +312,6 @@ fn from_multistatus(
 
     delta
 }
-
-/// Local name of the precondition refusing a sync token (RFC 6578 §3.2).
-const VALID_SYNC_TOKEN: &str = "valid-sync-token";
 
 #[cfg(test)]
 mod tests {

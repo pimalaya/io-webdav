@@ -8,9 +8,10 @@ use core::arch::aarch64::*;
 
 use crate::rfc4918::xml::lanes::{LaneMask, Lanes};
 
+pub(crate) const LANE_BITS: u32 = 4;
+
 pub(crate) type Vector = uint8x16_t;
 pub(crate) type Bits = u64;
-pub(crate) const LANE_BITS: u32 = 4;
 
 impl Lanes {
     #[inline(always)]

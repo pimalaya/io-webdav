@@ -19,7 +19,7 @@
 //! # #[cfg(feature = "std")]
 //! # fn main() {
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     client::{IO, WebdavClient, std::WebdavClientStd},
 //!     rfc4918::{request::WebdavRequest, send::webdav_send},
 //! };
 //! use url::Url;
@@ -57,16 +57,6 @@ use url::Url;
 use crate::rfc4918::{
     WebdavMemberFailure, WebdavMultistatusParseError, body_text, parse_multistatus, summarized,
 };
-
-/// Successful terminal output of a WebDAV send coroutine.
-#[derive(Debug)]
-pub struct WebdavSendOk<T> {
-    /// The HTTP response head (status line and headers), its body moved to
-    /// [`body`](Self::body).
-    pub response: HttpResponse,
-    /// The coroutine-specific parsed body.
-    pub body: T,
-}
 
 /// Failure causes during a WebDAV send.
 ///
@@ -218,6 +208,16 @@ impl From<HttpSendError> for WebdavSendError {
     fn from(err: HttpSendError) -> Self {
         Self::Send(err)
     }
+}
+
+/// Successful terminal output of a WebDAV send coroutine.
+#[derive(Debug)]
+pub struct WebdavSendOk<T> {
+    /// The HTTP response head (status line and headers), its body moved to
+    /// [`body`](Self::body).
+    pub response: HttpResponse,
+    /// The coroutine-specific parsed body.
+    pub body: T,
 }
 
 /// Shows a variant carrying a status and a body.

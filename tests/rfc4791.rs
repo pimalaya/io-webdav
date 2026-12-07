@@ -1,3 +1,5 @@
+//! # CalDAV
+//!
 //! Offline coverage of the CalDAV layer (RFC 4791): the calendar and item
 //! vocabularies, the request-body helpers and every coroutine, resumed against
 //! scripted HTTP response bytes.
@@ -8,7 +10,6 @@ mod common;
 
 use std::{collections::BTreeSet, sync::OnceLock};
 
-use common::*;
 use io_http::coroutine::HttpRedirectDecision;
 use io_webdav::{
     rfc4791::{
@@ -31,7 +32,77 @@ use io_webdav::{
 };
 use url::Url;
 
+use crate::common::*;
+
 const UA: &str = "io-webdav/test";
+
+const CALENDAR_PROPSTAT: &str = "<d:propstat><d:prop><d:resourcetype><d:collection/>\
+    <c:calendar/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>";
+const ITEM_PROPSTAT: &str = "<d:propstat><d:prop><d:getetag>\"e\"</d:getetag>\
+    <c:calendar-data>BEGIN:VCALENDAR</c:calendar-data></d:prop>\
+    <d:status>HTTP/1.1 200 OK</d:status></d:propstat>";
+const GONE_STATUS: &str = "<d:status>HTTP/1.1 404 Not Found</d:status>";
+
+const ITEMS_XML: &str = r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:response>
+    <d:href>/dav/calendars/personal/event-1.ics</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:getetag>"etag-1"</d:getetag>
+        <c:calendar-data>BEGIN:VCALENDAR
+END:VCALENDAR</c:calendar-data>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/dav/calendars/personal/event-2</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:getetag>"etag-2"</d:getetag>
+        <c:calendar-data>BEGIN:VCALENDAR
+END:VCALENDAR</c:calendar-data>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/dav/calendars/personal/no-data.ics</d:href>
+    <d:propstat>
+      <d:prop><d:getetag>"etag-3"</d:getetag></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/dav/calendars/personal/</d:href>
+    <d:propstat>
+      <d:prop><c:calendar-data>BEGIN:VCALENDAR</c:calendar-data></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href></d:href>
+    <d:propstat>
+      <d:prop><c:calendar-data>BEGIN:VCALENDAR</c:calendar-data></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#;
+
+/// Items whose `calendar-data` escapes each CR, as iCloud and Fastmail write
+/// it, one of them indented inside the element and one blank.
+const WHOLE_ITEMS_XML: &str =
+    "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">
+ <d:response><d:href>/dav/calendars/personal/a.ics</d:href><d:propstat><d:prop>
+  <c:calendar-data>BEGIN:VCALENDAR&#13;\nVERSION:2.0&#13;\nEND:VCALENDAR&#13;\n</c:calendar-data>
+ </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+ <d:response><d:href>/dav/calendars/personal/indented.ics</d:href><d:propstat><d:prop>
+  <c:calendar-data>\n   BEGIN:VCALENDAR&#13;\nEND:VCALENDAR&#13;\n  </c:calendar-data>
+ </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+ <d:response><d:href>/dav/calendars/personal/blank.ics</d:href><d:propstat><d:prop>
+  <c:calendar-data>\n  </c:calendar-data>
+ </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>";
 
 /// The base URL the suite addresses, living as long as the coroutines
 /// borrowing it.
@@ -351,13 +422,6 @@ fn caldav_multistatus(responses: &str) -> Vec<u8> {
     ))
 }
 
-const CALENDAR_PROPSTAT: &str = "<d:propstat><d:prop><d:resourcetype><d:collection/>\
-    <c:calendar/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>";
-const ITEM_PROPSTAT: &str = "<d:propstat><d:prop><d:getetag>\"e\"</d:getetag>\
-    <c:calendar-data>BEGIN:VCALENDAR</c:calendar-data></d:prop>\
-    <d:status>HTTP/1.1 200 OK</d:status></d:propstat>";
-const GONE_STATUS: &str = "<d:status>HTTP/1.1 404 Not Found</d:status>";
-
 #[test]
 fn a_listed_calendar_or_item_carries_its_href_as_served() {
     let home = "/dav/calendars/";
@@ -619,52 +683,6 @@ fn calendar_home_set_follows_a_redirect_and_resolves_against_its_target() {
 
 // --- item coroutines ---
 
-const ITEMS_XML: &str = r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
-  <d:response>
-    <d:href>/dav/calendars/personal/event-1.ics</d:href>
-    <d:propstat>
-      <d:prop>
-        <d:getetag>"etag-1"</d:getetag>
-        <c:calendar-data>BEGIN:VCALENDAR
-END:VCALENDAR</c:calendar-data>
-      </d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>
-  <d:response>
-    <d:href>/dav/calendars/personal/event-2</d:href>
-    <d:propstat>
-      <d:prop>
-        <d:getetag>"etag-2"</d:getetag>
-        <c:calendar-data>BEGIN:VCALENDAR
-END:VCALENDAR</c:calendar-data>
-      </d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>
-  <d:response>
-    <d:href>/dav/calendars/personal/no-data.ics</d:href>
-    <d:propstat>
-      <d:prop><d:getetag>"etag-3"</d:getetag></d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>
-  <d:response>
-    <d:href>/dav/calendars/personal/</d:href>
-    <d:propstat>
-      <d:prop><c:calendar-data>BEGIN:VCALENDAR</c:calendar-data></d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>
-  <d:response>
-    <d:href></d:href>
-    <d:propstat>
-      <d:prop><c:calendar-data>BEGIN:VCALENDAR</c:calendar-data></d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>
-</d:multistatus>"#;
-
 #[test]
 fn list_items_maps_calendar_data_entries() {
     let list = caldav_item_list(
@@ -892,21 +910,6 @@ fn multiget_items_returns_a_missing_item() {
         }]
     );
 }
-
-/// Items whose `calendar-data` escapes each CR, as iCloud and Fastmail write
-/// it, one of them indented inside the element and one blank.
-const WHOLE_ITEMS_XML: &str =
-    "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">
- <d:response><d:href>/dav/calendars/personal/a.ics</d:href><d:propstat><d:prop>
-  <c:calendar-data>BEGIN:VCALENDAR&#13;\nVERSION:2.0&#13;\nEND:VCALENDAR&#13;\n</c:calendar-data>
- </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
- <d:response><d:href>/dav/calendars/personal/indented.ics</d:href><d:propstat><d:prop>
-  <c:calendar-data>\n   BEGIN:VCALENDAR&#13;\nEND:VCALENDAR&#13;\n  </c:calendar-data>
- </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
- <d:response><d:href>/dav/calendars/personal/blank.ics</d:href><d:propstat><d:prop>
-  <c:calendar-data>\n  </c:calendar-data>
- </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
-</d:multistatus>";
 
 #[test]
 fn an_item_keeps_its_calendar_data_whole() {

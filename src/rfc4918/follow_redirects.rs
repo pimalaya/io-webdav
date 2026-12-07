@@ -34,7 +34,7 @@
 //! # #[cfg(feature = "std")]
 //! # fn main() {
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     client::{IO, WebdavClient, std::WebdavClientStd},
 //!     rfc4918::{
 //!         follow_redirects::webdav_follow_redirects, request::WebdavRequest,
 //!     },
@@ -84,32 +84,6 @@ use crate::rfc4918::{
 /// How many redirects [`webdav_follow_redirects`] follows, when its host
 /// decides to follow them.
 pub const WEBDAV_DISCOVERY_MAX_REDIRECTS: usize = 5;
-
-/// Successful terminal output of a redirect-aware send: the response, its
-/// body and the URL the request ended at.
-///
-/// Its [`Debug`](fmt::Debug) shows the URL through io-http's [`HttpUrlLog`].
-pub struct WebdavFollowRedirectsOk<T> {
-    /// The URL the response answers: the request's own, or the target of the
-    /// last redirect followed. A relative href of the response resolves
-    /// against it (RFC 4918 §8.3).
-    pub url: Url,
-    /// The HTTP response head (status line and headers), its body moved to
-    /// [`body`](Self::body).
-    pub response: HttpResponse,
-    /// The coroutine-specific parsed body.
-    pub body: T,
-}
-
-impl<T: fmt::Debug> fmt::Debug for WebdavFollowRedirectsOk<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WebdavFollowRedirectsOk")
-            .field("url", &HttpUrlLog(self.url.as_str()))
-            .field("response", &self.response)
-            .field("body", &self.body)
-            .finish()
-    }
-}
 
 /// Failure causes during a redirect-aware WebDAV send.
 ///
@@ -195,6 +169,32 @@ impl From<WebdavMultistatusParseError> for WebdavFollowRedirectsError {
 impl From<HttpSendError> for WebdavFollowRedirectsError {
     fn from(err: HttpSendError) -> Self {
         Self::Send(err)
+    }
+}
+
+/// Successful terminal output of a redirect-aware send: the response, its
+/// body and the URL the request ended at.
+///
+/// Its [`Debug`](fmt::Debug) shows the URL through io-http's [`HttpUrlLog`].
+pub struct WebdavFollowRedirectsOk<T> {
+    /// The URL the response answers: the request's own, or the target of the
+    /// last redirect followed. A relative href of the response resolves
+    /// against it (RFC 4918 §8.3).
+    pub url: Url,
+    /// The HTTP response head (status line and headers), its body moved to
+    /// [`body`](Self::body).
+    pub response: HttpResponse,
+    /// The coroutine-specific parsed body.
+    pub body: T,
+}
+
+impl<T: fmt::Debug> fmt::Debug for WebdavFollowRedirectsOk<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebdavFollowRedirectsOk")
+            .field("url", &HttpUrlLog(self.url.as_str()))
+            .field("response", &self.response)
+            .field("body", &self.body)
+            .finish()
     }
 }
 

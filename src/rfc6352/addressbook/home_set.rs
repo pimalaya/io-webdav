@@ -17,7 +17,7 @@
 //! # #[cfg(feature = "std")]
 //! # fn main() {
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     client::{IO, WebdavClient, std::WebdavClientStd},
 //!     rfc6352::addressbook::home_set::carddav_addressbook_home_set,
 //! };
 //! use url::Url;

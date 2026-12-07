@@ -1,3 +1,5 @@
+//! # Live provider flows
+//!
 //! Live provider helpers.
 //!
 //! Each provider test drives [`WebdavClientStd`] against a live CalDAV /
@@ -67,7 +69,7 @@ use io_http::{
     rfc9110::send::HttpRedirect,
 };
 use io_webdav::{
-    client::{IO, WebdavClient, WebdavClientError, WebdavClientStd},
+    client::{IO, WebdavClient, error::WebdavClientError, std::WebdavClientStd},
     rfc4791::calendar::{CaldavCalendar, CaldavCalendarPatch},
     rfc4918::{SYNC_TOKEN, WebdavMultistatus, propfind::webdav_propfind, send::WebdavSendError},
     rfc6352::addressbook::{CarddavAddressbook, CarddavAddressbookPatch},
@@ -80,6 +82,10 @@ use io_webdav::{
 };
 use secrecy::SecretString;
 use url::Url;
+
+/// A sync token no server issued, which RFC 6578 section 3.2 has it refuse
+/// with the `valid-sync-token` precondition.
+const UNKNOWN_SYNC_TOKEN: &str = "http://io-webdav.invalid/sync/0";
 
 /// A suffix unique to one minted collection or resource id.
 ///
@@ -134,10 +140,6 @@ where
 fn report_leftover(what: &str, id: &str, err: &dyn Debug) {
     eprintln!("WARNING: could not clean up {what} {id}, remove it by hand: {err:?}");
 }
-
-/// A sync token no server issued, which RFC 6578 section 3.2 has it refuse
-/// with the `valid-sync-token` precondition.
-const UNKNOWN_SYNC_TOKEN: &str = "http://io-webdav.invalid/sync/0";
 
 /// Asserts a sync from [`UNKNOWN_SYNC_TOKEN`] did not pass for an empty delta
 /// while the resource `id` exists.

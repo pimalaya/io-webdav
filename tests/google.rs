@@ -1,3 +1,5 @@
+//! # Google live suite
+//!
 //! End-to-end CalDAV + CardDAV tests against Google.
 //!
 //! Google speaks CalDAV/CardDAV over HTTPS but only behind an OAuth2 Bearer
@@ -72,9 +74,6 @@ mod common;
 
 use std::{borrow::Cow, env, fs, time::Duration};
 
-use common::live::CarddavCardsChecks;
-use io_webdav::client::{WebdavClient, WebdavClientStd};
-
 use io_oauth::{
     client::{Oauth20Client, Oauth20ClientStd},
     rfc7523::{
@@ -82,10 +81,13 @@ use io_oauth::{
         auth_grant::Oauth20JwtBearerGrantRequestParams,
     },
 };
+use io_webdav::client::{WebdavClient, std::WebdavClientStd};
 use pimalaya_stream::net::NetHost;
 use secrecy::ExposeSecret;
 use serde::Deserialize;
 use url::Url;
+
+use crate::common::live::CarddavCardsChecks;
 
 /// The scope CalDAV needs whole: its narrowed forms are refused with a 403.
 const CALDAV_SCOPES: [&str; 1] = ["https://www.googleapis.com/auth/calendar"];

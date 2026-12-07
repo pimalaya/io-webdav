@@ -26,6 +26,17 @@ pub enum WebdavDepth {
     Infinity,
 }
 
+impl WebdavDepth {
+    /// The header value.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Zero => "0",
+            Self::One => "1",
+            Self::Infinity => "infinity",
+        }
+    }
+}
+
 /// The `Destination` header (RFC 4918 §10.3).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WebdavDestination {
@@ -79,35 +90,6 @@ pub struct WebdavEntityTag {
     pub opaque: String,
 }
 
-/// The `If-Match` or `If-None-Match` header (RFC 9110 §13.1.1, §13.1.2).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum WebdavEtagMatch {
-    /// `*`: any current representation.
-    Any,
-    /// The listed entity tags.
-    Tags(Vec<WebdavEntityTag>),
-}
-
-/// One value of the `Timeout` header (RFC 4918 §10.7).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WebdavTimeout {
-    /// `Second-n`.
-    Seconds(u32),
-    /// `Infinite`.
-    Infinite,
-}
-
-impl WebdavDepth {
-    /// The header value.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Zero => "0",
-            Self::One => "1",
-            Self::Infinity => "infinity",
-        }
-    }
-}
-
 impl WebdavEntityTag {
     /// Whether two tags match by the strong comparison of RFC 9110 §8.8.3.2.
     pub fn strong_eq(&self, other: &Self) -> bool {
@@ -127,6 +109,24 @@ impl fmt::Display for WebdavEntityTag {
             false => write!(f, "\"{}\"", self.opaque),
         }
     }
+}
+
+/// The `If-Match` or `If-None-Match` header (RFC 9110 §13.1.1, §13.1.2).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WebdavEtagMatch {
+    /// `*`: any current representation.
+    Any,
+    /// The listed entity tags.
+    Tags(Vec<WebdavEntityTag>),
+}
+
+/// One value of the `Timeout` header (RFC 4918 §10.7).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WebdavTimeout {
+    /// `Second-n`.
+    Seconds(u32),
+    /// `Infinite`.
+    Infinite,
 }
 
 impl fmt::Display for WebdavTimeout {

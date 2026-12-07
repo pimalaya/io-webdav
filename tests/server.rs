@@ -1,3 +1,5 @@
+//! # Server side
+//!
 //! Offline coverage of the server side, the client side as its oracle: each
 //! request body the client builds parses back to what the client meant, and
 //! each body the server writes reads back, through the client coroutines, to
@@ -9,7 +11,6 @@ mod common;
 
 use std::{collections::BTreeSet, num::NonZeroU32, sync::OnceLock};
 
-use common::*;
 use io_webdav::{
     rfc4791::{
         calendar::{
@@ -55,6 +56,8 @@ use io_webdav::{
     },
 };
 use url::Url;
+
+use crate::common::*;
 
 const UA: &str = "io-webdav/test";
 

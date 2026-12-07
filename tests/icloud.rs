@@ -1,3 +1,5 @@
+//! # iCloud live suite
+//!
 //! End-to-end CalDAV + CardDAV tests against Apple iCloud.
 //!
 //! iCloud serves CalDAV and CardDAV over HTTPS behind HTTP Basic auth, but only
@@ -34,7 +36,7 @@ mod common;
 
 use std::env;
 
-use common::live::CarddavCardsChecks;
+use crate::common::live::CarddavCardsChecks;
 
 /// CalDAV event CRUD inside an existing iCloud calendar.
 #[test]

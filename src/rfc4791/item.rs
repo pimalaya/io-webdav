@@ -40,6 +40,10 @@ use crate::{
     },
 };
 
+/// Properties requested when listing or batch-fetching item bodies.
+#[cfg(feature = "client")]
+pub(crate) const ITEM_PROPS: &[WebdavProperty] = &[GETETAG, CALENDAR_DATA];
+
 /// Item reference (id plus ETag, no body) returned by
 /// [`caldav_item_enum`](crate::rfc4791::item::enumerate::caldav_item_enum).
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -69,10 +73,6 @@ pub struct CaldavItemEntry {
     /// Raw iCalendar bytes: the whole text of `calendar-data`, untrimmed.
     pub data: Vec<u8>,
 }
-
-/// Properties requested when listing or batch-fetching item bodies.
-#[cfg(feature = "client")]
-pub(crate) const ITEM_PROPS: &[WebdavProperty] = &[GETETAG, CALENDAR_DATA];
 
 /// Joins a calendar collection path with an item resource id into the item
 /// resource path. io-webdav never adds nor strips an extension.

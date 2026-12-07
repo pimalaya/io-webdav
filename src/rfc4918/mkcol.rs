@@ -12,7 +12,7 @@
 //! # #[cfg(feature = "std")]
 //! # fn main() {
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     client::{IO, WebdavClient, std::WebdavClientStd},
 //!     rfc4918::{DISPLAYNAME, WebdavPropValue, mkcol::webdav_mkcol},
 //! };
 //! use url::Url;

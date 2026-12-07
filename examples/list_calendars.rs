@@ -1,3 +1,5 @@
+//! # List calendars
+//!
 //! List the calendars of a CalDAV account via the std-blocking
 //! [`WebdavClientStd`].
 //!
@@ -17,7 +19,7 @@
 use std::env;
 
 use io_http::rfc7617::basic::HttpAuthBasic;
-use io_webdav::client::{WebdavClient, WebdavClientStd};
+use io_webdav::client::{WebdavClient, std::WebdavClientStd};
 use secrecy::SecretString;
 use url::Url;
 

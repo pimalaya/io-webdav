@@ -50,6 +50,30 @@ use crate::rfc4918::{
     xml::{XmlAttrs, XmlEvent, XmlScanner, decode_attr, decode_text, local, same_name},
 };
 
+const NONE: u32 = u32::MAX;
+
+/// The newtype name [`whole_text`] asks for, which [`NodeDe`] answers with the
+/// untrimmed text.
+const WHOLE_TEXT: &str = "$io_webdav::whole_text";
+
+/// A deserialization failure, by message.
+#[derive(Debug)]
+struct DeError(String);
+
+impl fmt::Display for DeError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl core::error::Error for DeError {}
+
+impl de::Error for DeError {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+        DeError(msg.to_string())
+    }
+}
+
 /// Parsed `multistatus` body (RFC 4918 §14.16) whose responses carry typed
 /// properties.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -59,6 +83,14 @@ pub struct WebdavMultistatusOf<P> {
     /// The top-level `DAV:sync-token` of a `sync-collection` REPORT (RFC 6578
     /// §6.2); [`None`] outside sync responses.
     pub sync_token: Option<String>,
+}
+
+impl<P> Sealed for WebdavMultistatusOf<P> {}
+
+impl<P: DeserializeOwned> WebdavMultistatusParse for WebdavMultistatusOf<P> {
+    fn parse(xml: &str) -> Result<Self, WebdavMultistatusParseError> {
+        parse_multistatus_as(xml)
+    }
 }
 
 /// A `<response>` inside a [`WebdavMultistatusOf`].
@@ -102,14 +134,6 @@ pub struct WebdavUnreadableEntry {
     pub status: Option<u16>,
     /// The properties the server refused, with their `<propstat>` status.
     pub failures: Vec<WebdavPropFailure>,
-}
-
-impl<P> Sealed for WebdavMultistatusOf<P> {}
-
-impl<P: DeserializeOwned> WebdavMultistatusParse for WebdavMultistatusOf<P> {
-    fn parse(xml: &str) -> Result<Self, WebdavMultistatusParseError> {
-        parse_multistatus_as(xml)
-    }
 }
 
 /// Parses a `multistatus` body, deserializing the 2xx properties of each
@@ -363,8 +387,6 @@ impl<'a> Envelope<'a> {
     }
 }
 
-const NONE: u32 = u32::MAX;
-
 /// What an open element is to the envelope.
 #[derive(Clone, Copy, Debug)]
 enum Frame {
@@ -562,10 +584,6 @@ fn clark_field(fields: &'static [&'static str], node: &Node<'_>) -> Option<&'sta
     })
 }
 
-/// The newtype name [`whole_text`] asks for, which [`NodeDe`] answers with the
-/// untrimmed text.
-const WHOLE_TEXT: &str = "$io_webdav::whole_text";
-
 /// Reads a property's text whole, untrimmed, for a `deserialize_with` field.
 ///
 /// The PCDATA of `calendar-data` (RFC 4791 §9.6) and `address-data` (RFC 6352
@@ -601,22 +619,20 @@ impl<'de> Visitor<'de> for WholeTextVisitor {
     }
 }
 
-/// A deserialization failure, by message.
-#[derive(Debug)]
-struct DeError(String);
-
-impl fmt::Display for DeError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(&self.0)
-    }
+macro_rules! parse_number {
+    ($($method:ident $visit:ident $ty:ty),*) => {$(
+        fn $method<V: Visitor<'a>>(self, visitor: V) -> Result<V::Value, DeError> {
+            visitor.$visit(self.parse::<$ty>()?)
+        }
+    )*};
 }
 
-impl core::error::Error for DeError {}
-
-impl de::Error for DeError {
-    fn custom<T: fmt::Display>(msg: T) -> Self {
-        DeError(msg.to_string())
-    }
+macro_rules! forward_to_first {
+    ($($method:ident)*) => {$(
+        fn $method<V: Visitor<'a>>(self, visitor: V) -> Result<V::Value, DeError> {
+            self.first.$method(visitor)
+        }
+    )*};
 }
 
 /// One element.
@@ -660,14 +676,6 @@ impl<'n, 'a> NodeDe<'n, 'a> {
             de::Error::custom(format_args!("invalid number in {local}: {text}"))
         })
     }
-}
-
-macro_rules! parse_number {
-    ($($method:ident $visit:ident $ty:ty),*) => {$(
-        fn $method<V: Visitor<'a>>(self, visitor: V) -> Result<V::Value, DeError> {
-            visitor.$visit(self.parse::<$ty>()?)
-        }
-    )*};
 }
 
 impl<'n, 'a> Deserializer<'a> for NodeDe<'n, 'a> {
@@ -839,14 +847,6 @@ struct Group<'n, 'a> {
     len: usize,
 }
 
-macro_rules! forward_to_first {
-    ($($method:ident)*) => {$(
-        fn $method<V: Visitor<'a>>(self, visitor: V) -> Result<V::Value, DeError> {
-            self.first.$method(visitor)
-        }
-    )*};
-}
-
 impl<'n, 'a> Deserializer<'a> for Group<'n, 'a> {
     type Error = DeError;
 
@@ -992,32 +992,6 @@ struct Children<'n, 'a> {
     value: Value<'a>,
 }
 
-/// The keys a [`Children`] map returned, the first eight inline.
-#[derive(Default)]
-struct Seen<'a> {
-    inline: [&'a str; 8],
-    len: usize,
-    spill: BTreeSet<&'a str>,
-}
-
-impl<'a> Seen<'a> {
-    /// Adds `key`, returning whether it was new.
-    fn insert(&mut self, key: &'a str) -> bool {
-        let inline = &self.inline[..self.len];
-        if inline.iter().any(|seen| same_name(seen, key)) {
-            return false;
-        }
-
-        if self.len == self.inline.len() {
-            return self.spill.insert(key);
-        }
-
-        self.inline[self.len] = key;
-        self.len += 1;
-        true
-    }
-}
-
 impl<'n, 'a> MapAccess<'a> for Children<'n, 'a> {
     type Error = DeError;
 
@@ -1084,6 +1058,32 @@ impl<'n, 'a> MapAccess<'a> for Children<'n, 'a> {
                 "WebDAV property value read before its key",
             )),
         }
+    }
+}
+
+/// The keys a [`Children`] map returned, the first eight inline.
+#[derive(Default)]
+struct Seen<'a> {
+    inline: [&'a str; 8],
+    len: usize,
+    spill: BTreeSet<&'a str>,
+}
+
+impl<'a> Seen<'a> {
+    /// Adds `key`, returning whether it was new.
+    fn insert(&mut self, key: &'a str) -> bool {
+        let inline = &self.inline[..self.len];
+        if inline.iter().any(|seen| same_name(seen, key)) {
+            return false;
+        }
+
+        if self.len == self.inline.len() {
+            return self.spill.insert(key);
+        }
+
+        self.inline[self.len] = key;
+        self.len += 1;
+        true
     }
 }
 

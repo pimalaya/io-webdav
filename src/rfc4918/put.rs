@@ -14,7 +14,7 @@
 //! # #[cfg(feature = "std")]
 //! # fn main() {
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     client::{IO, WebdavClient, std::WebdavClientStd},
 //!     rfc4918::put::{WebdavPutArgs, webdav_put},
 //! };
 //! use url::Url;
@@ -54,6 +54,17 @@ use crate::rfc4918::{
     request::WebdavRequest,
     send::{WebdavSendError, WebdavSendOk, webdav_send},
 };
+
+/// Local name of the precondition a duplicate `UID` is refused with, spelled
+/// `CALDAV:no-uid-conflict` (RFC 4791 §5.3.2) and `CARDDAV:no-uid-conflict`
+/// (RFC 6352 §6.3.2).
+const NO_UID_CONFLICT: &str = "no-uid-conflict";
+
+/// Local name of the precondition RFC 6638 refuses a scheduling object
+/// resource with when another one of the user, in any calendar, already
+/// carries its `UID`: `CALDAV:unique-scheduling-object-resource`. Fastmail
+/// refuses a duplicate event with it, in a 403.
+const UNIQUE_SCHEDULING_OBJECT_RESOURCE: &str = "unique-scheduling-object-resource";
 
 /// Build inputs for [`webdav_put`].
 ///
@@ -126,14 +137,3 @@ pub(crate) fn duplicate_uid(err: WebdavSendError) -> WebdavSendError {
 
     WebdavSendError::HttpStatus { status, body }
 }
-
-/// Local name of the precondition a duplicate `UID` is refused with, spelled
-/// `CALDAV:no-uid-conflict` (RFC 4791 §5.3.2) and `CARDDAV:no-uid-conflict`
-/// (RFC 6352 §6.3.2).
-const NO_UID_CONFLICT: &str = "no-uid-conflict";
-
-/// Local name of the precondition RFC 6638 refuses a scheduling object
-/// resource with when another one of the user, in any calendar, already
-/// carries its `UID`: `CALDAV:unique-scheduling-object-resource`. Fastmail
-/// refuses a duplicate event with it, in a 403.
-const UNIQUE_SCHEDULING_OBJECT_RESOURCE: &str = "unique-scheduling-object-resource";

@@ -1,3 +1,5 @@
+//! # Log redaction
+//!
 //! Offline log test: a capturing logger records every line the coroutines
 //! log at trace level while they read hrefs carrying a userinfo and query
 //! values. It is alone in its binary so that the global logger sees no
@@ -15,7 +17,7 @@ use io_webdav::{
 use log::{LevelFilter, Log, Metadata, Record};
 use url::Url;
 
-use common::*;
+use crate::common::*;
 
 const UA: &str = "io-webdav/test";
 
@@ -27,6 +29,8 @@ const SECRETS: [&str; 2] = ["hunter2", "s3cr3t"];
 const BODY_TRACE: &str = "received multistatus body";
 
 static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+static LOGGER: Capturing = Capturing;
 
 /// A logger keeping every line it is given.
 struct Capturing;
@@ -42,8 +46,6 @@ impl Log for Capturing {
 
     fn flush(&self) {}
 }
-
-static LOGGER: Capturing = Capturing;
 
 /// An absolute href on the server, carrying a userinfo and a query value.
 fn href(path: &str) -> String {

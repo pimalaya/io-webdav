@@ -1,3 +1,5 @@
+//! # WebDAV core
+//!
 //! Offline coverage of the WebDAV core layer (RFC 4918): the request builder,
 //! the XML body generators, the multistatus parser, the shared helpers and
 //! every generic coroutine, all resumed against scripted HTTP response bytes.
@@ -8,7 +10,6 @@ mod common;
 
 use std::sync::OnceLock;
 
-use common::*;
 use io_http::{coroutine::HttpRedirectDecision, rfc9110::request::HttpRequest};
 use io_webdav::{
     rfc4918::{
@@ -41,14 +42,9 @@ use io_webdav::{
 };
 use url::Url;
 
-const UA: &str = "io-webdav/test";
+use crate::common::*;
 
-/// The base URL the suite addresses, living as long as the coroutines
-/// borrowing it.
-fn base() -> &'static Url {
-    static BASE: OnceLock<Url> = OnceLock::new();
-    BASE.get_or_init(|| Url::parse("https://dav.example.org/dav/").unwrap())
-}
+const UA: &str = "io-webdav/test";
 
 const CALDAV: WebdavNamespace = WebdavNamespace {
     uri: "urn:ietf:params:xml:ns:caldav",
@@ -58,6 +54,23 @@ const CALENDAR: WebdavProperty = WebdavProperty {
     ns: CALDAV,
     local: "calendar",
 };
+
+const ROW: &str = "<d:response><d:href>/a.ics</d:href></d:response>";
+
+/// The answer to a request that failed on a member (RFC 4918 §9.6.1).
+const LOCKED_MEMBER: &str = r#"<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/dav/personal/locked.ics</d:href>
+    <d:status>HTTP/1.1 423 Locked</d:status>
+  </d:response>
+</d:multistatus>"#;
+
+/// The base URL the suite addresses, living as long as the coroutines
+/// borrowing it.
+fn base() -> &'static Url {
+    static BASE: OnceLock<Url> = OnceLock::new();
+    BASE.get_or_init(|| Url::parse("https://dav.example.org/dav/").unwrap())
+}
 
 // --- XML generators ---
 
@@ -241,8 +254,6 @@ fn parse_multistatus_fails_at_a_mismatched_close() {
         WebdavMultistatusParseError::Incomplete(1)
     );
 }
-
-const ROW: &str = "<d:response><d:href>/a.ics</d:href></d:response>";
 
 #[test]
 fn parse_multistatus_fails_on_a_body_that_is_not_a_whole_multistatus() {
@@ -916,14 +927,6 @@ fn a_strong_etag_starting_like_a_weak_one_is_quoted() {
     let (request, _) = exchange(delete, &http_response("204 No Content", &[], ""));
     assert!(request.contains("if-match: \"w/abc\"\r\n"));
 }
-
-/// The answer to a request that failed on a member (RFC 4918 §9.6.1).
-const LOCKED_MEMBER: &str = r#"<d:multistatus xmlns:d="DAV:">
-  <d:response>
-    <d:href>/dav/personal/locked.ics</d:href>
-    <d:status>HTTP/1.1 423 Locked</d:status>
-  </d:response>
-</d:multistatus>"#;
 
 #[test]
 fn delete_copy_and_move_fail_on_a_multistatus_naming_a_failed_member() {

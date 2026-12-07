@@ -1,3 +1,5 @@
+//! # Radicale live suite
+//!
 //! End-to-end CalDAV + CardDAV tests against a local Radicale server.
 //!
 //! Start a local Radicale instance and run with:

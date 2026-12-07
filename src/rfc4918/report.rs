@@ -17,7 +17,7 @@
 //! # #[cfg(feature = "std")]
 //! # fn main() {
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     client::{IO, WebdavClient, std::WebdavClientStd},
 //!     rfc4791::calendar::calendar_query_body,
 //!     rfc4918::{GETETAG, WebdavMultistatus, report::webdav_report},
 //! };
@@ -55,6 +55,9 @@ use crate::rfc4918::{
     request::WebdavRequest,
     send::{WebdavSendError, webdav_send},
 };
+
+/// Local name of the precondition refusing a report (RFC 3253 §3.6).
+const SUPPORTED_REPORT: &str = "supported-report";
 
 /// Runs a `REPORT` against `path` with the given `Depth` and query `body`,
 /// and parses the multistatus body into `M`.
@@ -102,6 +105,3 @@ fn unsupported_report(err: WebdavSendError) -> WebdavSendError {
 
     WebdavSendError::HttpStatus { status, body }
 }
-
-/// Local name of the precondition refusing a report (RFC 3253 §3.6).
-const SUPPORTED_REPORT: &str = "supported-report";

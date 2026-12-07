@@ -40,6 +40,10 @@ use crate::{
     rfc6352::addressbook::ADDRESS_DATA,
 };
 
+/// Properties requested when listing or batch-fetching card bodies.
+#[cfg(feature = "client")]
+pub(crate) const CARD_PROPS: &[WebdavProperty] = &[GETETAG, ADDRESS_DATA];
+
 /// Card reference (id plus ETag, no body) returned by
 /// [`carddav_card_enum`](crate::rfc6352::card::enumerate::carddav_card_enum).
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -69,10 +73,6 @@ pub struct CarddavCardEntry {
     /// Raw vCard bytes: the whole text of `address-data`, untrimmed.
     pub data: Vec<u8>,
 }
-
-/// Properties requested when listing or batch-fetching card bodies.
-#[cfg(feature = "client")]
-pub(crate) const CARD_PROPS: &[WebdavProperty] = &[GETETAG, ADDRESS_DATA];
 
 /// Joins an addressbook collection path with a card resource id into the card
 /// resource path. io-webdav never adds nor strips an extension.

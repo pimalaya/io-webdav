@@ -57,10 +57,10 @@
 //! Two modules span the RFC modules and therefore live at the crate root.
 //! The optional [`client`] module (`client` feature) holds the
 //! `WebdavClient` and `WebdavClientAsync` trait pair, every method a default
-//! over one `run` an application implements on its own host, and, under
-//! `std`, `WebdavClientStd`, the blocking implementation over io-http's
-//! `HttpClientStd`. The optional `server` module (`server` feature) is the
-//! server side, without a session.
+//! over one `run` an application implements on its own host, its error in
+//! `client::error` and, under `std`, `client::std::WebdavClientStd` over
+//! io-http's `HttpClientStd`. The optional `server` module (`server`
+//! feature) is the server side, without a session.
 //!
 //! ## The coroutines
 //!

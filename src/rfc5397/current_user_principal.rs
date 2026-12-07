@@ -22,7 +22,7 @@
 //! # #[cfg(feature = "std")]
 //! # fn main() {
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     client::{IO, WebdavClient, std::WebdavClientStd},
 //!     rfc5397::current_user_principal::webdav_current_user_principal,
 //! };
 //! use url::Url;

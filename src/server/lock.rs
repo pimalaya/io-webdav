@@ -33,6 +33,16 @@ pub enum WebdavLockScope {
     Shared,
 }
 
+impl WebdavLockScope {
+    /// The element local name.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Exclusive => "exclusive",
+            Self::Shared => "shared",
+        }
+    }
+}
+
 /// A granted lock (RFC 4918 §14.1).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WebdavActiveLock {
@@ -48,16 +58,6 @@ pub struct WebdavActiveLock {
     pub token: String,
     /// The href of the locked resource.
     pub root: String,
-}
-
-impl WebdavLockScope {
-    /// The element local name.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Exclusive => "exclusive",
-            Self::Shared => "shared",
-        }
-    }
 }
 
 impl WebdavActiveLock {

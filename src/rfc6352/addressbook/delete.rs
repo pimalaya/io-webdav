@@ -8,7 +8,7 @@
 //! # #[cfg(feature = "std")]
 //! # fn main() {
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, WebdavClientStd},
+//!     client::{IO, WebdavClient, std::WebdavClientStd},
 //!     rfc6352::addressbook::delete::carddav_addressbook_delete,
 //! };
 //! use url::Url;

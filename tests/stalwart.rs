@@ -1,3 +1,5 @@
+//! # Stalwart live suite
+//!
 //! End-to-end CalDAV + CardDAV tests against a local Stalwart server.
 //!
 //! Start a local Stalwart instance and run with:

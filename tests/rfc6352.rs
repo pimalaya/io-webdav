@@ -1,3 +1,5 @@
+//! # CardDAV
+//!
 //! Offline coverage of the CardDAV layer (RFC 6352): the addressbook and card
 //! vocabularies, the request-body helpers and every coroutine, resumed against
 //! scripted HTTP response bytes.
@@ -7,9 +9,9 @@
 mod common;
 
 use core::num::NonZeroU32;
+
 use std::{collections::BTreeSet, sync::OnceLock};
 
-use common::*;
 use io_http::coroutine::HttpRedirectDecision;
 use io_webdav::{
     rfc4918::{
@@ -41,7 +43,76 @@ use io_webdav::{
 };
 use url::Url;
 
+use crate::common::*;
+
 const UA: &str = "io-webdav/test";
+
+const CARDS_XML: &str = r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">
+  <d:response>
+    <d:href>/dav/books/contacts/alice.vcf</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:getetag>"etag-1"</d:getetag>
+        <c:address-data>BEGIN:VCARD
+END:VCARD</c:address-data>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/dav/books/contacts/bob</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:getetag>"etag-2"</d:getetag>
+        <c:address-data>BEGIN:VCARD
+END:VCARD</c:address-data>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/dav/books/contacts/no-data.vcf</d:href>
+    <d:propstat>
+      <d:prop><d:getetag>"etag-3"</d:getetag></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/dav/books/contacts/</d:href>
+    <d:propstat>
+      <d:prop><c:address-data>BEGIN:VCARD</c:address-data></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href></d:href>
+    <d:propstat>
+      <d:prop><c:address-data>BEGIN:VCARD</c:address-data></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#;
+
+const ADDRESSBOOK_PROPSTAT: &str = "<d:propstat><d:prop><d:resourcetype><d:collection/>\
+    <c:addressbook/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>";
+const CARD_PROPSTAT: &str = "<d:propstat><d:prop><d:getetag>\"e\"</d:getetag>\
+    <c:address-data>BEGIN:VCARD</c:address-data></d:prop>\
+    <d:status>HTTP/1.1 200 OK</d:status></d:propstat>";
+const GONE_STATUS: &str = "<d:status>HTTP/1.1 404 Not Found</d:status>";
+
+/// Cards whose `address-data` escapes each CR, as iCloud and Fastmail write
+/// it, one of them indented inside the element and one blank.
+const WHOLE_CARDS_XML: &str = "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:carddav\">
+ <d:response><d:href>/dav/books/contacts/alice.vcf</d:href><d:propstat><d:prop>
+  <c:address-data>BEGIN:VCARD&#13;\nVERSION:3.0&#13;\nFN:Alice&#13;\nEND:VCARD&#13;\n</c:address-data>
+ </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+ <d:response><d:href>/dav/books/contacts/indented.vcf</d:href><d:propstat><d:prop>
+  <c:address-data>\n   BEGIN:VCARD&#13;\nEND:VCARD&#13;\n  </c:address-data>
+ </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+ <d:response><d:href>/dav/books/contacts/blank.vcf</d:href><d:propstat><d:prop>
+  <c:address-data>\n  </c:address-data>
+ </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>";
 
 /// The base URL the suite addresses, living as long as the coroutines
 /// borrowing it.
@@ -445,52 +516,6 @@ fn addressbook_home_set_follows_a_redirect_and_resolves_against_its_target() {
 
 // --- card coroutines ---
 
-const CARDS_XML: &str = r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">
-  <d:response>
-    <d:href>/dav/books/contacts/alice.vcf</d:href>
-    <d:propstat>
-      <d:prop>
-        <d:getetag>"etag-1"</d:getetag>
-        <c:address-data>BEGIN:VCARD
-END:VCARD</c:address-data>
-      </d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>
-  <d:response>
-    <d:href>/dav/books/contacts/bob</d:href>
-    <d:propstat>
-      <d:prop>
-        <d:getetag>"etag-2"</d:getetag>
-        <c:address-data>BEGIN:VCARD
-END:VCARD</c:address-data>
-      </d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>
-  <d:response>
-    <d:href>/dav/books/contacts/no-data.vcf</d:href>
-    <d:propstat>
-      <d:prop><d:getetag>"etag-3"</d:getetag></d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>
-  <d:response>
-    <d:href>/dav/books/contacts/</d:href>
-    <d:propstat>
-      <d:prop><c:address-data>BEGIN:VCARD</c:address-data></d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>
-  <d:response>
-    <d:href></d:href>
-    <d:propstat>
-      <d:prop><c:address-data>BEGIN:VCARD</c:address-data></d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>
-</d:multistatus>"#;
-
 #[test]
 fn list_cards_maps_address_data_entries() {
     let list = carddav_card_list(IO, base(), None, UA, "/dav/books/contacts/", every_card());
@@ -693,13 +718,6 @@ fn carddav_multistatus(responses: &str) -> Vec<u8> {
     ))
 }
 
-const ADDRESSBOOK_PROPSTAT: &str = "<d:propstat><d:prop><d:resourcetype><d:collection/>\
-    <c:addressbook/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>";
-const CARD_PROPSTAT: &str = "<d:propstat><d:prop><d:getetag>\"e\"</d:getetag>\
-    <c:address-data>BEGIN:VCARD</c:address-data></d:prop>\
-    <d:status>HTTP/1.1 200 OK</d:status></d:propstat>";
-const GONE_STATUS: &str = "<d:status>HTTP/1.1 404 Not Found</d:status>";
-
 #[test]
 fn a_listed_addressbook_or_card_carries_its_href_as_served() {
     let home = "/dav/books/";
@@ -771,20 +789,6 @@ fn a_written_card_carries_the_href_it_was_sent_to_or_located_at() {
         assert_eq!((ok.id.as_str(), ok.href.as_str()), (id, href));
     }
 }
-
-/// Cards whose `address-data` escapes each CR, as iCloud and Fastmail write
-/// it, one of them indented inside the element and one blank.
-const WHOLE_CARDS_XML: &str = "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:carddav\">
- <d:response><d:href>/dav/books/contacts/alice.vcf</d:href><d:propstat><d:prop>
-  <c:address-data>BEGIN:VCARD&#13;\nVERSION:3.0&#13;\nFN:Alice&#13;\nEND:VCARD&#13;\n</c:address-data>
- </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
- <d:response><d:href>/dav/books/contacts/indented.vcf</d:href><d:propstat><d:prop>
-  <c:address-data>\n   BEGIN:VCARD&#13;\nEND:VCARD&#13;\n  </c:address-data>
- </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
- <d:response><d:href>/dav/books/contacts/blank.vcf</d:href><d:propstat><d:prop>
-  <c:address-data>\n  </c:address-data>
- </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
-</d:multistatus>";
 
 #[test]
 fn a_card_keeps_its_address_data_whole() {
