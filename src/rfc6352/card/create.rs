@@ -32,8 +32,14 @@
 //! #     net: io_free_hosts::net::std;
 //! #     env: io_free_hosts::env::std;
 //! # }
-//! # let view = io_free_hosts::net::view::NetView::default();
-//! # let mut app = App::new(&view);
+//! # struct Config(std::sync::Arc<io_free_hosts::net::view::NetView>);
+//! # impl AsRef<std::sync::Arc<io_free_hosts::net::view::NetView>> for Config {
+//! #     fn as_ref(&self) -> &std::sync::Arc<io_free_hosts::net::view::NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(std::sync::Arc::new(Default::default()));
+//! # let mut app = App::new(&config);
 //!
 //! let base_url = "https://dav.example.org/".parse().unwrap();
 //! let mut session = WebdavSession::new(base_url, None);

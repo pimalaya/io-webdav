@@ -12,6 +12,8 @@
 //! ```rust,no_run
 //! # #[cfg(feature = "client")]
 //! # fn main() {
+//! use std::sync::Arc;
+//!
 //! use io_free_hosts::net::view::NetView;
 //! use io_webdav::client::{WebdavRun, WebdavSession};
 //!
@@ -20,8 +22,17 @@
 //!     env: io_free_hosts::env::std;
 //! }
 //!
-//! let view = NetView::default();
-//! let mut app = App::new(&view);
+//! /// The application's configuration, sharing its net view.
+//! struct Config(Arc<NetView>);
+//!
+//! impl AsRef<Arc<NetView>> for Config {
+//!     fn as_ref(&self) -> &Arc<NetView> {
+//!         &self.0
+//!     }
+//! }
+//!
+//! let config = Config(Arc::new(NetView::default()));
+//! let mut app = App::new(&config);
 //!
 //! let base_url = "https://dav.example.org/dav/".parse().unwrap();
 //! let mut session = WebdavSession::new(base_url, None);
@@ -216,8 +227,14 @@ impl WebdavSession {
     /// #     net: io_free_hosts::net::std;
     /// #     env: io_free_hosts::env::std;
     /// # }
-    /// # let view = io_free_hosts::net::view::NetView::default();
-    /// # let mut app = App::new(&view);
+    /// # struct Config(std::sync::Arc<io_free_hosts::net::view::NetView>);
+    /// # impl AsRef<std::sync::Arc<io_free_hosts::net::view::NetView>> for Config {
+    /// #     fn as_ref(&self) -> &std::sync::Arc<io_free_hosts::net::view::NetView> {
+    /// #         &self.0
+    /// #     }
+    /// # }
+    /// # let config = Config(std::sync::Arc::new(Default::default()));
+    /// # let mut app = App::new(&config);
     /// # let base_url = "https://dav.example.org/".parse().unwrap();
     /// # let mut session = WebdavSession::new(base_url, None);
     /// let calendar = "/dav/calendars/alice/work/";

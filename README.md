@@ -56,6 +56,8 @@ This library is composed of 2 layers, all no_std, behind the `client` feature (e
 An application declares its catalogue once with io-free's `app!`, then calls the commands of `WebdavRun` on it, lending each a `WebdavSession` that holds the base URL, the credential, what discovery cached and the connections kept from command to command:
 
 ```rust,ignore
+use std::sync::Arc;
+
 use io_free_hosts::net::view::NetView;
 use io_webdav::client::{WebdavRun, WebdavSession};
 
@@ -64,8 +66,17 @@ io_free::app! {
     env: io_free_hosts::env::std;
 }
 
-let view = NetView::default();
-let mut app = App::new(&view);
+/// The application's configuration, sharing its net view.
+struct Config(Arc<NetView>);
+
+impl AsRef<Arc<NetView>> for Config {
+    fn as_ref(&self) -> &Arc<NetView> {
+        &self.0
+    }
+}
+
+let config = Config(Arc::new(NetView::default()));
+let mut app = App::new(&config);
 let mut session = WebdavSession::new(base_url, Some(http_auth));
 
 app.caldav_calendar_home_set(&mut session)?;

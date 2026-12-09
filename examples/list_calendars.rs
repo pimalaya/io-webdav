@@ -16,7 +16,7 @@
 //!   cargo run --example list_calendars
 //! ```
 
-use std::env;
+use std::{env, sync::Arc};
 
 use io_free_hosts::net::view::NetView;
 use io_http::rfc7617::basic::HttpAuthBasic;
@@ -27,6 +27,16 @@ use url::Url;
 io_free::app! {
     net: io_free_hosts::net::std;
     env: io_free_hosts::env::std;
+}
+
+/// The application's configuration: the net view alone, shared with the
+/// net module.
+struct Config(Arc<NetView>);
+
+impl AsRef<Arc<NetView>> for Config {
+    fn as_ref(&self) -> &Arc<NetView> {
+        &self.0
+    }
 }
 
 fn main() {
@@ -43,8 +53,8 @@ fn main() {
     let basic = HttpAuthBasic::new(username, password).expect("no colon in WEBDAV_USERNAME");
     let auth = SecretString::from(basic.to_authorization());
 
-    let view = NetView::default();
-    let mut app = App::new(&view);
+    let config = Config(Arc::new(NetView::default()));
+    let mut app = App::new(&config);
     let mut session = WebdavSession::new(url, Some(auth));
 
     app.caldav_calendar_home_set(&mut session).unwrap();

@@ -71,7 +71,7 @@
 //!   the UID read back from the server.
 
 mod common;
-use std::{borrow::Cow, env, fs, time::Duration};
+use std::{borrow::Cow, env, fs, sync::Arc, time::Duration};
 
 use io_free_hosts::net::view::NetView;
 use io_oauth::{
@@ -86,7 +86,7 @@ use secrecy::ExposeSecret;
 use serde::Deserialize;
 use url::Url;
 
-use crate::common::live::{CarddavCardsChecks, Live};
+use crate::common::live::{CarddavCardsChecks, Config, Live};
 
 /// The scope CalDAV needs whole: its narrowed forms are refused with a 403.
 const CALDAV_SCOPES: [&str; 1] = ["https://www.googleapis.com/auth/calendar"];
@@ -321,8 +321,8 @@ fn mint_token(key: &str, subject: Option<&str>, scopes: &[&str]) -> String {
 
     let token_uri: Url = key.token_uri.parse().expect("the token URI is a valid URL");
 
-    let view = NetView::default();
-    let mut app = oauth::App::new(&view);
+    let config = Config(Arc::new(NetView::default()));
+    let mut app = oauth::App::new(&config);
     let mut session = Oauth20Session::new(token_uri, key.client_email.as_str());
 
     let claims = Oauth20JwtBearerClaims {

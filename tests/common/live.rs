@@ -59,7 +59,10 @@ use core::fmt::Debug;
 
 use std::{
     panic::{self, AssertUnwindSafe},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -111,14 +114,25 @@ impl Live {
     /// session addressing `base_url` with `auth`.
     pub fn new(base_url: Url, auth: Option<SecretString>) -> Self {
         Self {
-            app: App::new(view()),
+            app: App::new(&config()),
             session: WebdavSession::new(base_url, auth),
         }
     }
 }
 
-/// The network view of the live catalogues, built once.
-fn view() -> &'static NetView {
+/// The configuration of a catalogue: the net view alone, shared with the
+/// net module.
+pub struct Config(pub Arc<NetView>);
+
+impl AsRef<Arc<NetView>> for Config {
+    fn as_ref(&self) -> &Arc<NetView> {
+        &self.0
+    }
+}
+
+/// The configuration of the live catalogues, bounding every socket
+/// operation with [`TIMEOUT`].
+fn config() -> Config {
     let view = NetView {
         connect_timeout: Some(TIMEOUT),
         read_timeout: Some(TIMEOUT),
@@ -126,7 +140,7 @@ fn view() -> &'static NetView {
         ..NetView::default()
     };
 
-    Box::leak(Box::new(view))
+    Config(Arc::new(view))
 }
 
 /// A suffix unique to one minted collection or resource id.
@@ -510,7 +524,7 @@ pub fn google_carddav_base(token: &str) -> Url {
         .header("Depth", "0");
 
     let url = request.url.clone();
-    let mut app = App::new(view());
+    let mut app = App::new(&config());
     let mut layer = HttpLayer::default();
     let response = app
         .http_send(&mut layer, request)
