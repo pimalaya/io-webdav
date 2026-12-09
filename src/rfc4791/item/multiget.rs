@@ -10,26 +10,33 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! # #[cfg(feature = "std")]
+//! # #[cfg(feature = "client")]
 //! # fn main() {
+//! use io_free::run::Run;
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, std::WebdavClientStd},
+//!     client::WebdavSession,
 //!     rfc4791::item::multiget::caldav_item_multiget,
 //! };
-//! use url::Url;
+//! # io_free::app! {
+//! #     net: io_free_hosts::net::std;
+//! #     env: io_free_hosts::env::std;
+//! # }
+//! # let view = io_free_hosts::net::view::NetView::default();
+//! # let mut app = App::new(&view);
 //!
-//! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let opts = Default::default();
-//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
+//! let base_url = "https://dav.example.org/".parse().unwrap();
+//! let mut session = WebdavSession::new(base_url, None);
 //!
 //! let calendar = "/dav/calendars/alice/work/";
 //! let ids = ["event-1.ics", "event-2.ics"];
-//! let multiget = caldav_item_multiget(
-//!     IO, &base_url, None, "io-webdav", calendar, &ids,
-//! );
-//! println!("{} items", client.run(multiget).unwrap().items.len());
+//! let multiget = app.run(|io| {
+//!     session.run(io, async |http, base, auth, ua| {
+//!         caldav_item_multiget(http, base, auth, ua, calendar, &ids).await
+//!     })
+//! });
+//! println!("{} items", multiget.unwrap().items.len());
 //! # }
-//! # #[cfg(not(feature = "std"))]
+//! # #[cfg(not(feature = "client"))]
 //! # fn main() {}
 //! ```
 

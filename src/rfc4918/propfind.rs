@@ -13,38 +13,49 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! # #[cfg(feature = "std")]
+//! # #[cfg(feature = "client")]
 //! # fn main() {
+//! use io_free::run::Run;
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, std::WebdavClientStd},
+//!     client::WebdavSession,
 //!     rfc4918::{
 //!         DISPLAYNAME, RESOURCETYPE, propfind::webdav_propfind,
 //!         typed::WebdavMultistatusOf,
 //!     },
 //! };
 //! use serde::Deserialize;
-//! use url::Url;
+//! # io_free::app! {
+//! #     net: io_free_hosts::net::std;
+//! #     env: io_free_hosts::env::std;
+//! # }
+//! # let view = io_free_hosts::net::view::NetView::default();
+//! # let mut app = App::new(&view);
 //!
 //! #[derive(Debug, Default, Deserialize)]
 //! struct Props {
 //!     displayname: Option<String>,
 //! }
 //!
-//! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let opts = Default::default();
-//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
+//! let base_url = "https://dav.example.org/".parse().unwrap();
+//! let mut session = WebdavSession::new(base_url, None);
 //!
 //! let props = [RESOURCETYPE, DISPLAYNAME];
-//! let propfind = webdav_propfind::<WebdavMultistatusOf<Props>, _>(
-//!     IO, &base_url, None, "io-webdav", "/dav/", 1, &props,
-//! );
-//! let multistatus = client.run(propfind).unwrap();
+//! let propfind = app.run(|io| {
+//!     session.run(io, async |http, base, auth, ua| {
+//!         webdav_propfind::<WebdavMultistatusOf<Props>, _>(
+//!             http, base, auth, ua,
+//!             "/dav/", 1, &props,
+//!         )
+//!         .await
+//!     })
+//! });
+//! let multistatus = propfind.unwrap();
 //!
 //! for response in &multistatus.responses {
 //!     println!("{}: {:?}", response.href, response.props.displayname);
 //! }
 //! # }
-//! # #[cfg(not(feature = "std"))]
+//! # #[cfg(not(feature = "client"))]
 //! # fn main() {}
 //! ```
 

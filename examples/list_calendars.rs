@@ -1,11 +1,11 @@
 //! # List calendars
 //!
-//! List the calendars of a CalDAV account via the std-blocking
-//! [`WebdavClientStd`].
+//! List the calendars of a CalDAV account with the commands of `WebdavRun`,
+//! on an `app!` catalogue over io-free-hosts' std modules.
 //!
-//! The crate picks no TLS provider: this example takes pimalaya-stream's
-//! `rustls-ring` through the dev-dependencies, so the client opens `https://`
-//! URLs end-to-end.
+//! The crate picks no TLS provider: this example takes io-free-hosts'
+//! `rustls-ring` through the dev-dependencies, so the session opens
+//! `https://` URLs end-to-end.
 //!
 //! # Usage
 //!
@@ -18,10 +18,16 @@
 
 use std::env;
 
+use io_free_hosts::net::view::NetView;
 use io_http::rfc7617::basic::HttpAuthBasic;
-use io_webdav::client::{WebdavClient, std::WebdavClientStd};
+use io_webdav::client::{WebdavRun, WebdavSession};
 use secrecy::SecretString;
 use url::Url;
+
+io_free::app! {
+    net: io_free_hosts::net::std;
+    env: io_free_hosts::env::std;
+}
 
 fn main() {
     env_logger::init();
@@ -33,12 +39,17 @@ fn main() {
 
     let username = env::var("WEBDAV_USERNAME").expect("WEBDAV_USERNAME env var");
     let password = env::var("WEBDAV_PASSWORD").expect("WEBDAV_PASSWORD env var");
-    let auth = HttpAuthBasic::new(username, password).to_authorization();
+    let password = SecretString::from(password);
+    let basic = HttpAuthBasic::new(username, password).expect("no colon in WEBDAV_USERNAME");
+    let auth = SecretString::from(basic.to_authorization());
 
-    let mut client = WebdavClientStd::new(url, Some(SecretString::from(auth)), Default::default());
-    client.calendar_home_set().unwrap();
+    let view = NetView::default();
+    let mut app = App::new(&view);
+    let mut session = WebdavSession::new(url, Some(auth));
 
-    for calendar in client.calendar_list().unwrap() {
+    app.caldav_calendar_home_set(&mut session).unwrap();
+
+    for calendar in app.caldav_calendar_list(&mut session).unwrap() {
         println!("{}: {:?}", calendar.id, calendar.display_name);
     }
 }

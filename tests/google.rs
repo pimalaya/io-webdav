@@ -71,23 +71,22 @@
 //!   the UID read back from the server.
 
 mod common;
-
 use std::{borrow::Cow, env, fs, time::Duration};
 
+use io_free_hosts::net::view::NetView;
 use io_oauth::{
-    client::{Oauth20Client, Oauth20ClientStd},
+    client::{Oauth20Run, Oauth20Session},
     rfc7523::{
         assertion::{Oauth20JwtBearerClaims, Oauth20JwtBearerKey},
         auth_grant::Oauth20JwtBearerGrantRequestParams,
     },
 };
-use io_webdav::client::{WebdavClient, std::WebdavClientStd};
-use pimalaya_stream::net::NetHost;
+use io_webdav::client::WebdavRun;
 use secrecy::ExposeSecret;
 use serde::Deserialize;
 use url::Url;
 
-use crate::common::live::CarddavCardsChecks;
+use crate::common::live::{CarddavCardsChecks, Live};
 
 /// The scope CalDAV needs whole: its narrowed forms are refused with a 403.
 const CALDAV_SCOPES: [&str; 1] = ["https://www.googleapis.com/auth/calendar"];
@@ -99,6 +98,16 @@ const CARDDAV_SCOPES: [&str; 2] = [
 ];
 
 const DEFAULT_SUBJECT: &str = "google@pimalaya.org";
+
+/// The catalogue minting a token: the OAuth commands ask the time module
+/// too.
+mod oauth {
+    io_free::app! {
+        net: io_free_hosts::net::std;
+        env: io_free_hosts::env::std;
+        time: io_free_hosts::time::std;
+    }
+}
 
 /// CalDAV event CRUD inside the primary calendar of the service account
 /// itself, the one principal a key gets the full `calendar` scope for.
@@ -138,11 +147,20 @@ fn caldav_secondary_calendars() {
 
     let base = Url::parse("https://apidata.googleusercontent.com/caldav/v2/").unwrap();
     let auth = common::bearer_auth(&token(None, &CALDAV_SCOPES));
-    let mut client = WebdavClientStd::new(base.clone(), Some(auth), Default::default());
-    client.current_user_principal().expect("principal");
-    client.calendar_home_set().expect("home set");
+    let mut client = Live::new(base, Some(auth));
+    client
+        .app
+        .webdav_current_user_principal(&mut client.session)
+        .expect("principal");
+    client
+        .app
+        .caldav_calendar_home_set(&mut client.session)
+        .expect("home set");
 
-    let calendars = client.calendar_list().expect("list calendars");
+    let calendars = client
+        .app
+        .caldav_calendar_list(&mut client.session)
+        .expect("list calendars");
     let find = |id: &str| {
         calendars
             .iter()
@@ -167,29 +185,51 @@ fn caldav_secondary_calendars() {
          SUMMARY:io-webdav secondary\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
     );
     let created = client
-        .item_create(&source.id, &format!("{uid}.ics"), ics.into_bytes())
+        .app
+        .caldav_item_create(
+            &mut client.session,
+            &source.id,
+            &format!("{uid}.ics"),
+            ics.into_bytes(),
+        )
         .expect("create event in the secondary calendar");
-    let read = client.item_read(&source.id, &created.id);
+    let read = client
+        .app
+        .caldav_item_read(&mut client.session, &source.id, &created.id);
     assert!(
         read.is_ok(),
         "event not found where it was written: {read:?}"
     );
 
-    let moved = client.item_move(&source.id, &created.id, &target.id, None);
+    let moved = client.app.caldav_item_move(
+        &mut client.session,
+        &source.id,
+        &created.id,
+        &target.id,
+        None,
+    );
     eprintln!("move: {moved:?}");
     if moved.is_ok() {
         eprintln!(
             "after move, target read: {:?}",
-            client.item_read(&target.id, &created.id).map(|_| ())
+            client
+                .app
+                .caldav_item_read(&mut client.session, &target.id, &created.id)
+                .map(|_| ())
         );
         eprintln!(
             "after move, source read: {:?}",
-            client.item_read(&source.id, &created.id).map(|_| ())
+            client
+                .app
+                .caldav_item_read(&mut client.session, &source.id, &created.id)
+                .map(|_| ())
         );
     }
 
     for calendar in [&source, &target] {
-        let _ = client.item_delete(&calendar.id, &created.id, None);
+        let _ = client
+            .app
+            .caldav_item_delete(&mut client.session, &calendar.id, &created.id, None);
     }
 }
 
@@ -281,8 +321,9 @@ fn mint_token(key: &str, subject: Option<&str>, scopes: &[&str]) -> String {
 
     let token_uri: Url = key.token_uri.parse().expect("the token URI is a valid URL");
 
-    let mut client =
-        Oauth20ClientStd::new(NetHost::default(), token_uri, key.client_email.as_str());
+    let view = NetView::default();
+    let mut app = oauth::App::new(&view);
+    let mut session = Oauth20Session::new(token_uri, key.client_email.as_str());
 
     let claims = Oauth20JwtBearerClaims {
         iss: key.client_email.as_str().into(),
@@ -291,9 +332,7 @@ fn mint_token(key: &str, subject: Option<&str>, scopes: &[&str]) -> String {
         ..Default::default()
     };
 
-    // NOTE: iat and exp come from the clock here, in the std client; the
-    // coroutine layer underneath stays clock-free.
-    let assertion = client
+    let assertion = session
         .jwt_bearer_assertion_sign(&signer, claims, None, Duration::from_secs(600))
         .expect("sign the assertion");
 
@@ -302,8 +341,8 @@ fn mint_token(key: &str, subject: Option<&str>, scopes: &[&str]) -> String {
         scope: Default::default(),
     };
 
-    let response = client
-        .jwt_bearer_grant_request(params)
+    let response = app
+        .oauth20_jwt_bearer_grant_request(&mut session, params)
         .expect("trade the assertion for an access token");
 
     match response {

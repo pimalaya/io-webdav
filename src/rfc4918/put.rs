@@ -11,33 +11,43 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! # #[cfg(feature = "std")]
+//! # #[cfg(feature = "client")]
 //! # fn main() {
+//! use io_free::run::Run;
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, std::WebdavClientStd},
+//!     client::WebdavSession,
 //!     rfc4918::put::{WebdavPutArgs, webdav_put},
 //! };
-//! use url::Url;
+//! # io_free::app! {
+//! #     net: io_free_hosts::net::std;
+//! #     env: io_free_hosts::env::std;
+//! # }
+//! # let view = io_free_hosts::net::view::NetView::default();
+//! # let mut app = App::new(&view);
 //!
-//! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let opts = Default::default();
-//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
+//! let base_url = "https://dav.example.org/".parse().unwrap();
+//! let mut session = WebdavSession::new(base_url, None);
 //!
-//! let put = webdav_put(IO, WebdavPutArgs {
-//!     base_url: &base_url,
-//!     http_auth: None,
-//!     user_agent: "io-webdav",
-//!     path: "/dav/calendars/personal/event-1.ics",
-//!     content_type: "text/calendar; charset=utf-8",
-//!     body: b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".to_vec(),
-//!     if_match: None,
-//!     if_none_match: Some("*"),
+//! let put = app.run(|io| {
+//!     session.run(io, async |http, base, auth, ua| {
+//!         let args = WebdavPutArgs {
+//!             base_url: base,
+//!             http_auth: auth,
+//!             user_agent: ua,
+//!             path: "/dav/calendars/personal/event-1.ics",
+//!             content_type: "text/calendar; charset=utf-8",
+//!             body: b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".to_vec(),
+//!             if_match: None,
+//!             if_none_match: Some("*"),
+//!         };
+//!
+//!         webdav_put(http, args).await
+//!     })
 //! });
 //!
-//! let ok = client.run(put).unwrap();
-//! println!("{:?}", ok.response.header("etag"));
+//! println!("{:?}", put.unwrap().response.header("etag"));
 //! # }
-//! # #[cfg(not(feature = "std"))]
+//! # #[cfg(not(feature = "client"))]
 //! # fn main() {}
 //! ```
 

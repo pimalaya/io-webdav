@@ -21,26 +21,37 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! # #[cfg(feature = "std")]
+//! # #[cfg(feature = "client")]
 //! # fn main() {
+//! use io_free::run::Run;
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, std::WebdavClientStd},
+//!     client::WebdavSession,
 //!     rfc4791::item::create::caldav_item_create,
 //! };
-//! use url::Url;
+//! # io_free::app! {
+//! #     net: io_free_hosts::net::std;
+//! #     env: io_free_hosts::env::std;
+//! # }
+//! # let view = io_free_hosts::net::view::NetView::default();
+//! # let mut app = App::new(&view);
 //!
-//! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let opts = Default::default();
-//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
+//! let base_url = "https://dav.example.org/".parse().unwrap();
+//! let mut session = WebdavSession::new(base_url, None);
 //!
 //! let calendar = "/dav/calendars/alice/work/";
 //! let ical = b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".to_vec();
-//! let create = caldav_item_create(
-//!     IO, &base_url, None, "io-webdav", calendar, "event-1.ics", ical,
-//! );
-//! println!("{}", client.run(create).unwrap().id);
+//! let create = app.run(|io| {
+//!     session.run(io, async |http, base, auth, ua| {
+//!         caldav_item_create(
+//!             http, base, auth, ua,
+//!             calendar, "event-1.ics", ical,
+//!         )
+//!         .await
+//!     })
+//! });
+//! println!("{}", create.unwrap().id);
 //! # }
-//! # #[cfg(not(feature = "std"))]
+//! # #[cfg(not(feature = "client"))]
 //! # fn main() {}
 //! ```
 

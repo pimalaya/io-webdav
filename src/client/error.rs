@@ -1,12 +1,11 @@
 //! # WebDAV client error
 //!
-//! The one error every client method fails with, wrapping the error of the
-//! coroutine it ran or naming what the client refused before any request.
+//! The one error every command fails with, wrapping the error of the
+//! coroutine it ran or naming what the session refused before any request.
 
 use core::fmt;
 
 use alloc::{
-    boxed::Box,
     string::{String, ToString},
     vec::Vec,
 };
@@ -25,7 +24,7 @@ use crate::{
     rfc6578::sync_collection::WebdavSyncCollectionError,
 };
 
-/// Errors returned by the client surfaces.
+/// Errors returned by the commands of `WebdavRun` and `WebdavRunAsync`.
 ///
 /// Its [`Debug`](fmt::Debug) shows the URL of a relocated discovery as its
 /// [`Display`](fmt::Display) does, through io-http's [`HttpUrlLog`].
@@ -39,23 +38,24 @@ pub enum WebdavClientError {
     /// An id was refused before any request was asked: it would address
     /// another resource than the one meant.
     InvalidId(WebdavIdError),
-    /// The client has no principal URL yet; `current_user_principal` must run
-    /// first.
+    /// The session has no principal URL; `webdav_current_user_principal`
+    /// must find one first.
     MissingPrincipal,
-    /// The client has no calendar home-set yet; `calendar_home_set` must run
-    /// first.
+    /// The session has no calendar home-set; `caldav_calendar_home_set` must
+    /// find one first.
     MissingCalendarHomeSet,
-    /// The client has no addressbook home-set yet; `addressbook_home_set` must
-    /// run first.
+    /// The session has no addressbook home-set;
+    /// `carddav_addressbook_home_set` must find one first.
     MissingAddressbookHomeSet,
-    /// A discovery request ended on another origin than the base URL, its
-    /// host having followed a redirect there: this URL, where it ended.
+    /// A discovery request ended on another origin than the base URL, the
+    /// session's redirect decision having followed it there: this URL,
+    /// where it ended.
     ///
-    /// The client addresses every path it discovers on its base URL, so it
+    /// The session addresses every path it discovers on its base URL, so it
     /// goes no further, neither there nor back to the old origin. A caller
-    /// accepting the move builds a new client with this URL as its base URL,
-    /// which sends that origin the credential: the decision to trust it is
-    /// the caller's, as for any base URL.
+    /// accepting the move builds a new session with this URL as its base
+    /// URL, which sends that origin the credential: the decision to trust it
+    /// is the caller's, as for any base URL.
     DiscoveryRelocated(Url),
     /// The server refused one or more properties of a `PROPPATCH` (RFC 4918
     /// §9.2). The request itself succeeded: a `PROPPATCH` answers 207 whatever
@@ -66,12 +66,6 @@ pub enum WebdavClientError {
     /// so a silent response is a change that did not happen: iCloud answers
     /// this way for a collection it does not have.
     PropertiesIgnored(Vec<String>),
-    /// The implementor's own transport failed.
-    ///
-    /// `WebdavClientStd` answers its network failures to the coroutine, so
-    /// they come back in its error; this variant is for failures outside any
-    /// coroutine, such as a JNI upcall or a runtime-specific socket error.
-    Transport(Box<dyn core::error::Error + Send + Sync>),
 }
 
 impl WebdavClientError {
@@ -115,12 +109,9 @@ impl WebdavClientError {
     ///
     /// It walks the source chain with io-http's [`http_send_error`], so that
     /// a caller tells a network failure from a refusal without matching every
-    /// method's error.
+    /// command's error.
     pub fn http_send_error(&self) -> Option<&HttpSendError> {
-        match self {
-            Self::Transport(err) => http_send_error(err.as_ref()),
-            err => http_send_error(err),
-        }
+        http_send_error(self)
     }
 }
 
@@ -148,7 +139,6 @@ impl fmt::Debug for WebdavClientError {
             Self::PropertiesIgnored(names) => {
                 f.debug_tuple("PropertiesIgnored").field(names).finish()
             }
-            Self::Transport(err) => f.debug_tuple("Transport").field(err).finish(),
         }
     }
 }
@@ -161,13 +151,13 @@ impl fmt::Display for WebdavClientError {
             Self::WebdavSyncCollection(err) => fmt::Display::fmt(err, f),
             Self::InvalidId(err) => fmt::Display::fmt(err, f),
             Self::MissingPrincipal => f.write_str(
-                "WebDAV client missing principal URL; call `current_user_principal` first",
+                "WebDAV session missing principal URL; call `webdav_current_user_principal` first",
             ),
             Self::MissingCalendarHomeSet => f.write_str(
-                "WebDAV client missing calendar home-set; call `calendar_home_set` first",
+                "WebDAV session missing calendar home-set; call `caldav_calendar_home_set` first",
             ),
             Self::MissingAddressbookHomeSet => f.write_str(
-                "WebDAV client missing addressbook home-set; call `addressbook_home_set` first",
+                "WebDAV session missing addressbook home-set; call `carddav_addressbook_home_set` first",
             ),
             Self::DiscoveryRelocated(url) => {
                 let url = HttpUrlLog(url.as_str());
@@ -181,7 +171,6 @@ impl fmt::Display for WebdavClientError {
                 let names = names.join(", ");
                 write!(f, "WebDAV server ignored the property update: {names}")
             }
-            Self::Transport(err) => fmt::Display::fmt(err, f),
         }
     }
 }
@@ -193,7 +182,6 @@ impl core::error::Error for WebdavClientError {
             Self::WebdavFollowRedirects(err) => core::error::Error::source(err),
             Self::WebdavSyncCollection(err) => core::error::Error::source(err),
             Self::InvalidId(err) => core::error::Error::source(err),
-            Self::Transport(err) => err.as_ref().source(),
             _ => None,
         }
     }

@@ -5,25 +5,36 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! # #[cfg(feature = "std")]
+//! # #[cfg(feature = "client")]
 //! # fn main() {
+//! use io_free::run::Run;
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, std::WebdavClientStd},
+//!     client::WebdavSession,
 //!     rfc6352::addressbook::delete::carddav_addressbook_delete,
 //! };
-//! use url::Url;
+//! # io_free::app! {
+//! #     net: io_free_hosts::net::std;
+//! #     env: io_free_hosts::env::std;
+//! # }
+//! # let view = io_free_hosts::net::view::NetView::default();
+//! # let mut app = App::new(&view);
 //!
-//! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let opts = Default::default();
-//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
+//! let base_url = "https://dav.example.org/".parse().unwrap();
+//! let mut session = WebdavSession::new(base_url, None);
 //!
 //! let home = "/dav/addressbooks/alice/";
-//! let delete = carddav_addressbook_delete(
-//!     IO, &base_url, None, "io-webdav", home, "family",
-//! );
-//! client.run(delete).unwrap();
+//! let delete = app.run(|io| {
+//!     session.run(io, async |http, base, auth, ua| {
+//!         carddav_addressbook_delete(
+//!             http, base, auth, ua,
+//!             home, "family",
+//!         )
+//!         .await
+//!     })
+//! });
+//! delete.unwrap();
 //! # }
-//! # #[cfg(not(feature = "std"))]
+//! # #[cfg(not(feature = "client"))]
 //! # fn main() {}
 //! ```
 

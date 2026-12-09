@@ -5,19 +5,24 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! # #[cfg(feature = "std")]
+//! # #[cfg(feature = "client")]
 //! # fn main() {
+//! use io_free::run::Run;
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, std::WebdavClientStd},
+//!     client::WebdavSession,
 //!     rfc4791::calendar::{
 //!         CaldavCalendarPatch, update::caldav_calendar_update,
 //!     },
 //! };
-//! use url::Url;
+//! # io_free::app! {
+//! #     net: io_free_hosts::net::std;
+//! #     env: io_free_hosts::env::std;
+//! # }
+//! # let view = io_free_hosts::net::view::NetView::default();
+//! # let mut app = App::new(&view);
 //!
-//! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let opts = Default::default();
-//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
+//! let base_url = "https://dav.example.org/".parse().unwrap();
+//! let mut session = WebdavSession::new(base_url, None);
 //!
 //! let patch = CaldavCalendarPatch {
 //!     id: "work".into(),
@@ -26,12 +31,14 @@
 //! };
 //!
 //! let home = "/dav/calendars/alice/";
-//! let update = caldav_calendar_update(
-//!     IO, &base_url, None, "io-webdav", home, &patch,
-//! );
-//! println!("{:?}", client.run(update).unwrap().multistatus);
+//! let update = app.run(|io| {
+//!     session.run(io, async |http, base, auth, ua| {
+//!         caldav_calendar_update(http, base, auth, ua, home, &patch).await
+//!     })
+//! });
+//! println!("{:?}", update.unwrap().multistatus);
 //! # }
-//! # #[cfg(not(feature = "std"))]
+//! # #[cfg(not(feature = "client"))]
 //! # fn main() {}
 //! ```
 

@@ -19,26 +19,33 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! # #[cfg(feature = "std")]
+//! # #[cfg(feature = "client")]
 //! # fn main() {
+//! use io_free::run::Run;
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, std::WebdavClientStd},
+//!     client::WebdavSession,
 //!     rfc5397::current_user_principal::webdav_current_user_principal,
 //! };
-//! use url::Url;
+//! # io_free::app! {
+//! #     net: io_free_hosts::net::std;
+//! #     env: io_free_hosts::env::std;
+//! # }
+//! # let view = io_free_hosts::net::view::NetView::default();
+//! # let mut app = App::new(&view);
 //!
-//! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let opts = Default::default();
-//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
+//! let base_url = "https://dav.example.org/".parse().unwrap();
+//! let mut session = WebdavSession::new(base_url, None);
 //!
-//! let discovery = webdav_current_user_principal(
-//!     IO, &base_url, None, "io-webdav",
-//! );
-//! let principal = client.run(discovery).unwrap().body;
+//! let discovery = app.run(|io| {
+//!     session.run(io, async |http, base, auth, ua| {
+//!         webdav_current_user_principal(http, base, auth, ua).await
+//!     })
+//! });
+//! let principal = discovery.unwrap().body;
 //!
 //! println!("{principal:?}");
 //! # }
-//! # #[cfg(not(feature = "std"))]
+//! # #[cfg(not(feature = "client"))]
 //! # fn main() {}
 //! ```
 

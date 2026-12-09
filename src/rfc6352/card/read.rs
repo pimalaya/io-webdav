@@ -8,26 +8,37 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! # #[cfg(feature = "std")]
+//! # #[cfg(feature = "client")]
 //! # fn main() {
+//! use io_free::run::Run;
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, std::WebdavClientStd},
+//!     client::WebdavSession,
 //!     rfc6352::card::read::carddav_card_read,
 //! };
-//! use url::Url;
+//! # io_free::app! {
+//! #     net: io_free_hosts::net::std;
+//! #     env: io_free_hosts::env::std;
+//! # }
+//! # let view = io_free_hosts::net::view::NetView::default();
+//! # let mut app = App::new(&view);
 //!
-//! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let opts = Default::default();
-//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
+//! let base_url = "https://dav.example.org/".parse().unwrap();
+//! let mut session = WebdavSession::new(base_url, None);
 //!
 //! let addressbook = "/dav/addressbooks/alice/family/";
-//! let coroutine = carddav_card_read(
-//!     IO, &base_url, None, "io-webdav", addressbook, "card-1.vcf",
-//! );
-//! let item = client.run(coroutine).unwrap();
+//! let coroutine = app.run(|io| {
+//!     session.run(io, async |http, base, auth, ua| {
+//!         carddav_card_read(
+//!             http, base, auth, ua,
+//!             addressbook, "card-1.vcf",
+//!         )
+//!         .await
+//!     })
+//! });
+//! let item = coroutine.unwrap();
 //! println!("{} bytes, etag {:?}", item.data.len(), item.etag);
 //! # }
-//! # #[cfg(not(feature = "std"))]
+//! # #[cfg(not(feature = "client"))]
 //! # fn main() {}
 //! ```
 

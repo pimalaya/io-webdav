@@ -5,19 +5,23 @@
 //!
 //! [`script`] answers each HTTP request the coroutine asks with the next
 //! canned reply, of the same kind, and keeps it for the test to look at.
-//! [`Wire`] runs coroutines inside io-http's layer over a network host
-//! handing canned response bytes, so that a test scripts a server's answer as
-//! it comes on the wire and reads the request bytes the layer wrote.
+//! [`Wire`] runs coroutines inside io-http's layer on a test catalogue
+//! whose net module hands canned response bytes, so that a test scripts a
+//! server's answer as it comes on the wire and reads the request bytes
+//! the layer wrote.
 
 #![allow(dead_code)]
 
-use std::{collections::VecDeque, future::Future, pin::pin};
+use std::{
+    future::Future,
+    ops::{Deref, DerefMut},
+    pin::pin,
+};
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer, ReadBuffers},
-    io::Io,
-    net::{Handle, Net, NetError, NetOutput, NetRead, NetYield},
+    buffer::{ReadBuffer, ReadBuffers},
     pump::{Pump, PumpState},
+    run::Run as _,
 };
 use io_http::{
     coroutine::{
@@ -27,8 +31,10 @@ use io_http::{
     rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
 };
 
-/// The handle every connection of a [`Wire`] gets.
-const HANDLE: Handle = Handle(0);
+use crate::common::{
+    blocking,
+    net::{NetWire, Read},
+};
 
 /// What a scripted run gave.
 pub struct Run<T> {
@@ -185,143 +191,68 @@ fn kind(reply: Option<&HttpOutput<'static>>) -> &'static str {
     }
 }
 
-/// What a scripted network read hands the layer.
-pub enum Read {
-    /// These bytes, whole.
-    Bytes(Vec<u8>),
-    /// This failure.
-    Fail(NetError),
-}
-
-/// A network host answering io-http's layer with canned reads, every
-/// connection on the same handle, and keeping the bytes written.
+/// A blocking catalogue over [`NetWire`] running coroutines inside
+/// io-http's layer, the module reached through `Deref`.
 ///
-/// The layer outlives each run, as a client's does, so that a connection a
-/// response left alive serves the next request. It probes no idle connection:
-/// a closed one is found by the request sent on it.
+/// The catalogue and the layer outlive each run, as an application's do, so
+/// that a connection a response left alive serves the next request. The
+/// layer probes no idle connection: a closed one is found by the request
+/// sent on it.
 pub struct Wire {
-    /// The reads still to hand, in order; past them every read is the end of
-    /// the stream.
-    pub reads: VecDeque<Read>,
-    /// The bytes written, every request in order.
-    pub written: Vec<u8>,
-    /// How many connections were asked, refused ones included.
-    pub connects: usize,
-    /// How many connections the host opens before refusing the next ones,
-    /// `None` opening every one.
-    pub max_connects: Option<usize>,
-    /// How many of the next writes fail as on a socket the peer reset.
-    pub write_fails: usize,
+    /// The catalogue answering the layer's network requests.
+    pub app: blocking::App<'static>,
     layer: HttpLayer,
-    buffers: ReadBuffers,
 }
 
 impl Wire {
-    /// A host handing `reads`, each a response's bytes, in order.
+    /// A catalogue handing `reads`, each a response's bytes, in order.
     pub fn new(reads: impl IntoIterator<Item = Vec<u8>>) -> Self {
         Self::steps(reads.into_iter().map(Read::Bytes))
     }
 
-    /// A host handing `reads` in order.
+    /// A catalogue handing `reads` in order.
     pub fn steps(reads: impl IntoIterator<Item = Read>) -> Self {
         let mut layer = HttpLayer::default();
         layer.probe = false;
 
         Self {
-            reads: reads.into_iter().collect(),
-            written: Vec::new(),
-            connects: 0,
-            max_connects: None,
-            write_fails: 0,
+            app: app(reads),
             layer,
-            buffers: ReadBuffers::new(64, 64 * 1024 * 1024),
         }
     }
 
     /// Runs `coroutine` over [`Http`] inside io-http's layer, answering its
     /// network requests with the next reads.
     pub fn run<F: Future>(&mut self, coroutine: F) -> F::Output {
-        let Self {
-            reads,
-            written,
-            connects,
-            max_connects,
-            write_fails,
-            layer,
-            buffers,
-        } = self;
+        let layer = &mut self.layer;
 
-        let inner = pin!(coroutine);
-        let outer = pin!(http_layer(Io::<Net>::new(), inner, layer));
-        let mut pump = Pump::<Net, _, _>::new(outer, buffers);
-
-        loop {
-            let (request, mut answer) = match pump.resume() {
-                PumpState::Yielded { request, answer } => (request, answer),
-                PumpState::Complete(output) => break output,
-            };
-
-            match request {
-                NetYield::Connect(_) => {
-                    *connects += 1;
-
-                    if max_connects.is_some_and(|max| *connects > max) {
-                        answer.reply(NetOutput::Connect(Err(refused("connection refused"))));
-                        continue;
-                    }
-
-                    answer.reply(NetOutput::Connect(Ok(HANDLE)));
-                }
-                NetYield::TlsUpgrade(_) => answer.reply(NetOutput::TlsUpgrade(Ok(()))),
-                NetYield::Write((_, bytes)) => {
-                    if *write_fails > 0 {
-                        *write_fails -= 1;
-                        answer.reply(NetOutput::Write(Err(refused("connection reset"))));
-                        continue;
-                    }
-
-                    written.extend_from_slice(&bytes);
-                    answer.reply(NetOutput::Write(Ok(())));
-                }
-                NetYield::Close(handle) => {
-                    answer.buffers().remove(handle);
-                    answer.reply(NetOutput::Close(Ok(())));
-                }
-                NetYield::Read((handle, _)) => {
-                    let bytes = match reads.pop_front() {
-                        Some(Read::Bytes(bytes)) => bytes,
-                        Some(Read::Fail(err)) => {
-                            answer.fail::<NetRead>(err);
-                            continue;
-                        }
-                        None => Vec::new(),
-                    };
-
-                    let mut rest = bytes.as_slice();
-
-                    loop {
-                        let spare = answer.spare(handle).expect("read buffer full");
-                        let n = spare.len().min(rest.len());
-                        spare[..n].copy_from_slice(&rest[..n]);
-                        rest = &rest[n..];
-
-                        if rest.is_empty() {
-                            answer.filled(handle, n);
-                            break;
-                        }
-
-                        answer.buffers().filled(handle, n);
-                    }
-                }
-            }
-        }
+        self.app.run(|io| async move {
+            let inner = pin!(coroutine);
+            http_layer(io, inner, layer).await
+        })
     }
+}
 
-    /// The bytes written so far, lowercased, for case-insensitive
-    /// assertions.
-    pub fn written_lowercase(&self) -> String {
-        String::from_utf8_lossy(&self.written).to_lowercase()
+impl Deref for Wire {
+    type Target = NetWire;
+
+    fn deref(&self) -> &NetWire {
+        &self.app.modules.net
     }
+}
+
+impl DerefMut for Wire {
+    fn deref_mut(&mut self) -> &mut NetWire {
+        &mut self.app.modules.net
+    }
+}
+
+/// A blocking catalogue whose net module hands `reads` in order.
+pub fn app(reads: impl IntoIterator<Item = Read>) -> blocking::App<'static> {
+    let mut app = blocking::App::new(&());
+    app.buffers = ReadBuffers::new(64, 64 * 1024 * 1024);
+    app.modules.net.reads.extend(reads);
+    app
 }
 
 /// Runs `coroutine` inside io-http's layer against the one response `reply`,
@@ -331,11 +262,6 @@ pub fn exchange<F: Future>(coroutine: F, reply: &[u8]) -> (String, F::Output) {
     let mut wire = Wire::new([reply.to_vec()]);
     let output = wire.run(coroutine);
     (wire.written_lowercase(), output)
-}
-
-/// A network failure of the peer's, `reason` its message.
-pub fn refused(reason: &'static str) -> NetError {
-    NetError::failed(std::io::Error::other(reason))
 }
 
 /// The request `coroutine` sends first, the coroutine dropped there.

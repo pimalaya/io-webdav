@@ -14,31 +14,42 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! # #[cfg(feature = "std")]
+//! # #[cfg(feature = "client")]
 //! # fn main() {
+//! use io_free::run::Run;
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, std::WebdavClientStd},
+//!     client::WebdavSession,
 //!     rfc4791::calendar::calendar_query_body,
 //!     rfc4918::{GETETAG, WebdavMultistatus, report::webdav_report},
 //! };
-//! use url::Url;
+//! # io_free::app! {
+//! #     net: io_free_hosts::net::std;
+//! #     env: io_free_hosts::env::std;
+//! # }
+//! # let view = io_free_hosts::net::view::NetView::default();
+//! # let mut app = App::new(&view);
 //!
-//! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let opts = Default::default();
-//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
+//! let base_url = "https://dav.example.org/".parse().unwrap();
+//! let mut session = WebdavSession::new(base_url, None);
 //!
 //! let body = calendar_query_body(&[GETETAG], "VEVENT");
 //! let path = "/dav/calendars/personal/";
-//! let report = webdav_report::<WebdavMultistatus, _>(
-//!     IO, &base_url, None, "io-webdav", path, 1, body,
-//! );
-//! let multistatus = client.run(report).unwrap();
+//! let report = app.run(|io| {
+//!     session.run(io, async |http, base, auth, ua| {
+//!         webdav_report::<WebdavMultistatus, _>(
+//!             http, base, auth, ua,
+//!             path, 1, body,
+//!         )
+//!         .await
+//!     })
+//! });
+//! let multistatus = report.unwrap();
 //!
 //! for response in &multistatus.responses {
 //!     println!("{}", response.href);
 //! }
 //! # }
-//! # #[cfg(not(feature = "std"))]
+//! # #[cfg(not(feature = "client"))]
 //! # fn main() {}
 //! ```
 

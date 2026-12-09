@@ -2,16 +2,17 @@
 //!
 //! Live provider helpers.
 //!
-//! Each provider test drives [`WebdavClientStd`] against a live CalDAV /
-//! CardDAV server. Call [`caldav`] for a full calendar CRUD flow and [`carddav`]
-//! for a full addressbook CRUD flow.
+//! Each provider test runs the commands of `WebdavRun` on a [`Live`]
+//! catalogue over io-free-hosts against a live CalDAV / CardDAV server.
+//! Call [`caldav`] for a full calendar CRUD flow and [`carddav`] for a full
+//! addressbook CRUD flow.
 //!
 //! Providers that forbid collection creation (Google and iCloud reject both
 //! `MKCALENDAR` and `MKCOL`, exposing only the collections they provision) get
 //! [`caldav_items`] / [`carddav_cards`]: item / card CRUD inside a caller-named
 //! existing collection, with no collection create or delete.
 //!
-//! The client keeps one connection per origin, reopened by io-http's layer
+//! The session keeps one connection per origin, reopened by io-http's layer
 //! when the server closed it, the way consumers run.
 //!
 //! These flows write to real production accounts, so everything a run creates
@@ -59,17 +60,17 @@ use core::fmt::Debug;
 use std::{
     panic::{self, AssertUnwindSafe},
     sync::atomic::{AtomicU32, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use io_free::run::Run;
+use io_free_hosts::net::view::NetView;
 use io_http::{
-    client::{HttpClient, HttpClientStd},
-    rfc6750::bearer::HttpAuthBearer,
-    rfc8615::well_known::http_well_known_request,
-    rfc9110::send::HttpRedirect,
+    client::HttpRun, layer::HttpLayer, rfc6750::bearer::HttpAuthBearer,
+    rfc8615::well_known::http_well_known_request, rfc9110::send::HttpRedirect,
 };
 use io_webdav::{
-    client::{IO, WebdavClient, error::WebdavClientError, std::WebdavClientStd},
+    client::{WebdavRun, WebdavSession, error::WebdavClientError},
     rfc4791::calendar::{CaldavCalendar, CaldavCalendarPatch},
     rfc4918::{SYNC_TOKEN, WebdavMultistatus, propfind::webdav_propfind, send::WebdavSendError},
     rfc6352::addressbook::{CarddavAddressbook, CarddavAddressbookPatch},
@@ -83,9 +84,50 @@ use io_webdav::{
 use secrecy::SecretString;
 use url::Url;
 
+/// How long a connect, a TLS handshake, a read or a write waits for the
+/// server.
+const TIMEOUT: Duration = Duration::from_secs(60);
+
 /// A sync token no server issued, which RFC 6578 section 3.2 has it refuse
 /// with the `valid-sync-token` precondition.
 const UNKNOWN_SYNC_TOKEN: &str = "http://io-webdav.invalid/sync/0";
+
+io_free::app! {
+    net: io_free_hosts::net::std;
+    env: io_free_hosts::env::std;
+}
+
+/// A catalogue over io-free-hosts' std modules, and the session its
+/// commands are lent, as a consumer holds them.
+pub struct Live {
+    /// The catalogue answering the network requests.
+    pub app: App<'static>,
+    /// The session of the account under test.
+    pub session: WebdavSession,
+}
+
+impl Live {
+    /// A catalogue bounding every socket operation with [`TIMEOUT`], and a
+    /// session addressing `base_url` with `auth`.
+    pub fn new(base_url: Url, auth: Option<SecretString>) -> Self {
+        Self {
+            app: App::new(view()),
+            session: WebdavSession::new(base_url, auth),
+        }
+    }
+}
+
+/// The network view of the live catalogues, built once.
+fn view() -> &'static NetView {
+    let view = NetView {
+        connect_timeout: Some(TIMEOUT),
+        read_timeout: Some(TIMEOUT),
+        write_timeout: Some(TIMEOUT),
+        ..NetView::default()
+    };
+
+    Box::leak(Box::new(view))
+}
 
 /// A suffix unique to one minted collection or resource id.
 ///
@@ -173,22 +215,17 @@ fn assert_precondition_failed<T: Debug>(result: Result<T, WebdavClientError>, wh
 /// resources, so they sync from a checkpoint rather than enumerating them all.
 /// The token is read at Depth 0 because Google leaves it out of a Depth 1
 /// listing, and refuses the empty-token initial sync with a 400.
-fn collection_sync_token(client: &mut WebdavClientStd, path: &str) -> String {
-    let base = client.context.base_url.clone();
-    let auth = client.context.http_auth.clone();
+fn collection_sync_token(client: &mut Live, path: &str) -> String {
     let props = [SYNC_TOKEN];
-    let propfind = webdav_propfind::<WebdavMultistatus, _>(
-        IO,
-        &base,
-        auth.as_ref(),
-        "io-webdav",
-        path,
-        0,
-        &props,
-    );
+    let session = &mut client.session;
 
     let multistatus = client
-        .run(propfind)
+        .app
+        .run(|io| {
+            session.run(io, async |http, base, auth, ua| {
+                webdav_propfind::<WebdavMultistatus, _>(http, base, auth, ua, path, 0, &props).await
+            })
+        })
         .unwrap_or_else(|err| panic!("sync token PROPFIND: {err}"));
 
     multistatus
@@ -207,17 +244,19 @@ fn collection_sync_token(client: &mut WebdavClientStd, path: &str) -> String {
 pub fn caldav(base_url: &str, auth: Option<SecretString>) {
     let _ = env_logger::try_init();
     let base = Url::parse(base_url).expect("parse base URL");
-    let mut client = WebdavClientStd::new(base.clone(), auth, Default::default());
+    let mut client = Live::new(base.clone(), auth);
 
     // --- discovery ---
 
     let principal = client
-        .current_user_principal()
+        .app
+        .webdav_current_user_principal(&mut client.session)
         .expect("current-user-principal discovery");
     assert!(!principal.path().is_empty(), "empty principal path");
 
     let home = client
-        .calendar_home_set()
+        .app
+        .caldav_calendar_home_set(&mut client.session)
         .expect("calendar-home-set discovery");
     assert!(!home.path().is_empty(), "empty calendar home-set path");
 
@@ -237,7 +276,10 @@ pub fn caldav(base_url: &str, auth: Option<SecretString>) {
         components: ["VEVENT".to_owned()].into(),
         ..Default::default()
     };
-    client.calendar_create(&calendar).expect("create calendar");
+    client
+        .app
+        .caldav_calendar_create(&mut client.session, &calendar)
+        .expect("create calendar");
 
     // NOTE: from here on the account holds a real collection, so every exit
     // path has to remove it. See with_cleanup.
@@ -245,7 +287,10 @@ pub fn caldav(base_url: &str, auth: Option<SecretString>) {
         &mut client,
         |client| caldav_body(client, &cal_id, &item_id, &item_name),
         |client| {
-            if let Err(err) = client.calendar_delete(&cal_id) {
+            if let Err(err) = client
+                .app
+                .caldav_calendar_delete(&mut client.session, &cal_id)
+            {
                 report_leftover("calendar", &cal_id, &err);
             }
         },
@@ -254,10 +299,13 @@ pub fn caldav(base_url: &str, auth: Option<SecretString>) {
 
 /// The body of the full CalDAV flow, everything that runs once the test
 /// calendar exists. Split out so [`with_cleanup`] can own the teardown.
-fn caldav_body(client: &mut WebdavClientStd, cal_id: &str, item_id: &str, item_name: &str) {
+fn caldav_body(client: &mut Live, cal_id: &str, item_id: &str, item_name: &str) {
     // --- PROPFIND list (verify creation) ---
 
-    let calendars = client.calendar_list().expect("list calendars");
+    let calendars = client
+        .app
+        .caldav_calendar_list(&mut client.session)
+        .expect("list calendars");
     let created_calendar = calendars
         .iter()
         .find(|c| c.id == cal_id)
@@ -280,9 +328,15 @@ fn caldav_body(client: &mut WebdavClientStd, cal_id: &str, item_id: &str, item_n
         display_name: Some(Some("io-webdav integration test (renamed)".to_owned())),
         ..Default::default()
     };
-    client.calendar_update(&renamed).expect("update calendar");
+    client
+        .app
+        .caldav_calendar_update(&mut client.session, &renamed)
+        .expect("update calendar");
 
-    let calendars = client.calendar_list().expect("list calendars");
+    let calendars = client
+        .app
+        .caldav_calendar_list(&mut client.session)
+        .expect("list calendars");
     let renamed = calendars.iter().find(|c| c.id == cal_id);
     assert_eq!(
         renamed.and_then(|c| c.display_name.as_deref()),
@@ -293,7 +347,9 @@ fn caldav_body(client: &mut WebdavClientStd, cal_id: &str, item_id: &str, item_n
     // --- PUT create event ---
 
     let created = client
-        .item_create(
+        .app
+        .caldav_item_create(
+            &mut client.session,
             cal_id,
             item_name,
             build_ics(item_id, "io-webdav event").into_bytes(),
@@ -303,7 +359,8 @@ fn caldav_body(client: &mut WebdavClientStd, cal_id: &str, item_id: &str, item_n
 
     // --- PUT a second event under the same UID (refused, RFC 4791 5.3.2.1) ---
 
-    let duplicate = client.item_create(
+    let duplicate = client.app.caldav_item_create(
+        &mut client.session,
         cal_id,
         &format!("duplicate-{item_name}"),
         build_ics(item_id, "io-webdav event (duplicate)").into_bytes(),
@@ -315,7 +372,11 @@ fn caldav_body(client: &mut WebdavClientStd, cal_id: &str, item_id: &str, item_n
 
     // --- REPORT list items (verify present) ---
 
-    let items = client.item_list(cal_id, "").expect("list items").items;
+    let items = client
+        .app
+        .caldav_item_list(&mut client.session, cal_id, "")
+        .expect("list items")
+        .items;
     // NOTE: an item is addressed by its id, i.e. the resource name the server
     // enumerates, used verbatim: we created `<item_id>.ics`, so that is its id
     // everywhere (io-webdav never adds nor strips an extension).
@@ -326,7 +387,10 @@ fn caldav_body(client: &mut WebdavClientStd, cal_id: &str, item_id: &str, item_n
 
     // --- REPORT enum item refs (ETag-only spine) ---
 
-    let refs = client.item_enum(cal_id, "").expect("enum items");
+    let refs = client
+        .app
+        .caldav_item_enum(&mut client.session, cal_id, "")
+        .expect("enum items");
     assert!(
         refs.refs.iter().any(|r| r.id == item_name),
         "created event {item_name} missing from etag-only enumeration"
@@ -335,7 +399,8 @@ fn caldav_body(client: &mut WebdavClientStd, cal_id: &str, item_id: &str, item_n
     // --- REPORT multiget (batch bodies) ---
 
     let fetched = client
-        .item_multiget(cal_id, &[item_name])
+        .app
+        .caldav_item_multiget(&mut client.session, cal_id, &[item_name])
         .expect("multiget items")
         .items;
     assert!(
@@ -348,7 +413,8 @@ fn caldav_body(client: &mut WebdavClientStd, cal_id: &str, item_id: &str, item_n
     // --- REPORT sync-collection (initial sync) ---
 
     let initial = client
-        .item_sync(cal_id, None, Default::default())
+        .app
+        .caldav_item_sync(&mut client.session, cal_id, None, Default::default())
         .expect("initial sync");
     assert!(
         initial.changed.iter().any(|c| c.href.contains(item_id)),
@@ -358,18 +424,28 @@ fn caldav_body(client: &mut WebdavClientStd, cal_id: &str, item_id: &str, item_n
 
     // --- REPORT sync-collection (unknown token, RFC 6578 section 3.2) ---
 
-    let unknown = client.item_sync(cal_id, Some(UNKNOWN_SYNC_TOKEN), Default::default());
+    let unknown = client.app.caldav_item_sync(
+        &mut client.session,
+        cal_id,
+        Some(UNKNOWN_SYNC_TOKEN),
+        Default::default(),
+    );
     assert_unknown_token_handled(unknown, item_id);
 
     // --- GET read item ---
 
-    let body = client.item_read(cal_id, item_name).expect("read item");
+    let body = client
+        .app
+        .caldav_item_read(&mut client.session, cal_id, item_name)
+        .expect("read item");
     assert!(!body.data.is_empty(), "read item returned empty body");
 
     // --- PUT update item ---
 
     client
-        .item_update(
+        .app
+        .caldav_item_update(
+            &mut client.session,
             cal_id,
             item_name,
             build_ics(item_id, "io-webdav event (updated)").into_bytes(),
@@ -380,7 +456,8 @@ fn caldav_body(client: &mut WebdavClientStd, cal_id: &str, item_id: &str, item_n
     // --- PUT update with the stale ETag (refused, RFC 9110 If-Match) ---
 
     if let Some(stale) = body.etag.as_deref() {
-        let refused = client.item_update(
+        let refused = client.app.caldav_item_update(
+            &mut client.session,
             cal_id,
             item_name,
             build_ics(item_id, "io-webdav event (stale)").into_bytes(),
@@ -392,13 +469,20 @@ fn caldav_body(client: &mut WebdavClientStd, cal_id: &str, item_id: &str, item_n
     // --- DELETE item (the removal the next sync must report) ---
 
     client
-        .item_delete(cal_id, item_name, None)
+        .app
+        .caldav_item_delete(&mut client.session, cal_id, item_name, None)
         .expect("delete item");
 
     // --- REPORT sync-collection (incremental sync reports the removal) ---
 
     let delta = client
-        .item_sync(cal_id, Some(&sync_token), Default::default())
+        .app
+        .caldav_item_sync(
+            &mut client.session,
+            cal_id,
+            Some(&sync_token),
+            Default::default(),
+        )
         .expect("incremental sync");
     assert!(
         delta.vanished.iter().any(|href| href.contains(item_id)),
@@ -426,8 +510,11 @@ pub fn google_carddav_base(token: &str) -> Url {
         .header("Depth", "0");
 
     let url = request.url.clone();
-    let mut http = HttpClientStd::default();
-    let response = http.send(request).expect("well-known PROPFIND");
+    let mut app = App::new(view());
+    let mut layer = HttpLayer::default();
+    let response = app
+        .http_send(&mut layer, request)
+        .expect("well-known PROPFIND");
 
     HttpRedirect::from_response(&url, &response)
         .expect("well-known should 301 to a context root")
@@ -445,23 +532,28 @@ pub fn google_carddav_base(token: &str) -> Url {
 pub fn caldav_items(base_url: &str, auth: Option<SecretString>, calendar_id: &str) {
     let _ = env_logger::try_init();
     let base = Url::parse(base_url).expect("parse base URL");
-    let mut client = WebdavClientStd::new(base.clone(), auth, Default::default());
+    let mut client = Live::new(base.clone(), auth);
 
     // --- discovery ---
 
     let principal = client
-        .current_user_principal()
+        .app
+        .webdav_current_user_principal(&mut client.session)
         .expect("current-user-principal discovery");
     assert!(!principal.path().is_empty(), "empty principal path");
 
     let home = client
-        .calendar_home_set()
+        .app
+        .caldav_calendar_home_set(&mut client.session)
         .expect("calendar-home-set discovery");
     assert!(!home.path().is_empty(), "empty calendar home-set path");
 
     // --- PROPFIND list (confirm the target calendar exists) ---
 
-    let calendars = client.calendar_list().expect("list calendars");
+    let calendars = client
+        .app
+        .caldav_calendar_list(&mut client.session)
+        .expect("list calendars");
     assert!(
         calendars.iter().any(|c| c.id == calendar_id),
         "target calendar {calendar_id} missing from home-set: {:?}",
@@ -479,7 +571,9 @@ pub fn caldav_items(base_url: &str, auth: Option<SecretString>, calendar_id: &st
     // --- PUT create event ---
 
     let created = client
-        .item_create(
+        .app
+        .caldav_item_create(
+            &mut client.session,
             calendar_id,
             &item_name,
             build_ics(&item_id, "io-webdav event").into_bytes(),
@@ -502,7 +596,11 @@ pub fn caldav_items(base_url: &str, auth: Option<SecretString>, calendar_id: &st
                 return;
             }
 
-            if let Err(err) = client.item_delete(calendar_id, &id, None) {
+            if let Err(err) =
+                client
+                    .app
+                    .caldav_item_delete(&mut client.session, calendar_id, &id, None)
+            {
                 report_leftover("event", &id, &err);
             }
         },
@@ -513,7 +611,7 @@ pub fn caldav_items(base_url: &str, auth: Option<SecretString>, calendar_id: &st
 /// event exists. Split out so [`with_cleanup`] can own the teardown, which
 /// `deleted` tells whether the event is already gone.
 fn caldav_items_body(
-    client: &mut WebdavClientStd,
+    client: &mut Live,
     deleted: &mut bool,
     calendar_id: &str,
     item_id: &str,
@@ -522,7 +620,11 @@ fn caldav_items_body(
 ) {
     // --- REPORT list items (verify present) ---
 
-    let items = client.item_list(calendar_id, "").expect("list items").items;
+    let items = client
+        .app
+        .caldav_item_list(&mut client.session, calendar_id, "")
+        .expect("list items")
+        .items;
     // NOTE: an item is addressed by its id, i.e. the resource name the server
     // enumerates, used verbatim: the id the create answered with, whatever name
     // we asked for (io-webdav never adds nor strips an extension).
@@ -533,7 +635,10 @@ fn caldav_items_body(
 
     // --- REPORT enum item refs (ETag-only spine) ---
 
-    let refs = client.item_enum(calendar_id, "").expect("enum items");
+    let refs = client
+        .app
+        .caldav_item_enum(&mut client.session, calendar_id, "")
+        .expect("enum items");
     assert!(
         refs.refs.iter().any(|r| r.id == item_name),
         "created event {item_name} missing from etag-only enumeration"
@@ -542,7 +647,8 @@ fn caldav_items_body(
     // --- REPORT multiget (batch bodies) ---
 
     let fetched = client
-        .item_multiget(calendar_id, &[item_name])
+        .app
+        .caldav_item_multiget(&mut client.session, calendar_id, &[item_name])
         .expect("multiget items")
         .items;
     assert!(
@@ -555,7 +661,13 @@ fn caldav_items_body(
     // --- REPORT sync-collection (from the checkpoint, reports the creation) ---
 
     let created = client
-        .item_sync(calendar_id, Some(checkpoint), Default::default())
+        .app
+        .caldav_item_sync(
+            &mut client.session,
+            calendar_id,
+            Some(checkpoint),
+            Default::default(),
+        )
         .expect("checkpoint sync");
     assert!(
         created.changed.iter().any(|c| c.href.contains(item_name)),
@@ -567,18 +679,28 @@ fn caldav_items_body(
 
     // --- REPORT sync-collection (unknown token, RFC 6578 section 3.2) ---
 
-    let unknown = client.item_sync(calendar_id, Some(UNKNOWN_SYNC_TOKEN), Default::default());
+    let unknown = client.app.caldav_item_sync(
+        &mut client.session,
+        calendar_id,
+        Some(UNKNOWN_SYNC_TOKEN),
+        Default::default(),
+    );
     assert_unknown_token_handled(unknown, item_name);
 
     // --- GET read item ---
 
-    let body = client.item_read(calendar_id, item_name).expect("read item");
+    let body = client
+        .app
+        .caldav_item_read(&mut client.session, calendar_id, item_name)
+        .expect("read item");
     assert!(!body.data.is_empty(), "read item returned empty body");
 
     // --- PUT update item ---
 
     client
-        .item_update(
+        .app
+        .caldav_item_update(
+            &mut client.session,
             calendar_id,
             item_name,
             build_ics(item_id, "io-webdav event (updated)").into_bytes(),
@@ -589,7 +711,8 @@ fn caldav_items_body(
     // --- PUT update with the stale ETag (refused, RFC 9110 If-Match) ---
 
     if let Some(stale) = body.etag.as_deref() {
-        let refused = client.item_update(
+        let refused = client.app.caldav_item_update(
+            &mut client.session,
             calendar_id,
             item_name,
             build_ics(item_id, "io-webdav event (stale)").into_bytes(),
@@ -601,14 +724,21 @@ fn caldav_items_body(
     // --- DELETE item (the removal the next sync must report) ---
 
     client
-        .item_delete(calendar_id, item_name, None)
+        .app
+        .caldav_item_delete(&mut client.session, calendar_id, item_name, None)
         .expect("delete item");
     *deleted = true;
 
     // --- REPORT sync-collection (incremental sync reports the removal) ---
 
     let delta = client
-        .item_sync(calendar_id, Some(&sync_token), Default::default())
+        .app
+        .caldav_item_sync(
+            &mut client.session,
+            calendar_id,
+            Some(&sync_token),
+            Default::default(),
+        )
         .expect("incremental sync");
     assert!(
         delta.vanished.iter().any(|href| href.contains(item_name)),
@@ -624,17 +754,19 @@ fn caldav_items_body(
 pub fn carddav(base_url: &str, auth: Option<SecretString>) {
     let _ = env_logger::try_init();
     let base = Url::parse(base_url).expect("parse base URL");
-    let mut client = WebdavClientStd::new(base.clone(), auth, Default::default());
+    let mut client = Live::new(base.clone(), auth);
 
     // --- discovery ---
 
     let principal = client
-        .current_user_principal()
+        .app
+        .webdav_current_user_principal(&mut client.session)
         .expect("current-user-principal discovery");
     assert!(!principal.path().is_empty(), "empty principal path");
 
     let home = client
-        .addressbook_home_set()
+        .app
+        .carddav_addressbook_home_set(&mut client.session)
         .expect("addressbook-home-set discovery");
     assert!(!home.path().is_empty(), "empty addressbook home-set path");
 
@@ -654,7 +786,8 @@ pub fn carddav(base_url: &str, auth: Option<SecretString>) {
         ..Default::default()
     };
     client
-        .addressbook_create(&addressbook)
+        .app
+        .carddav_addressbook_create(&mut client.session, &addressbook)
         .expect("create addressbook");
 
     // NOTE: from here on the account holds a real collection, so every exit
@@ -663,7 +796,10 @@ pub fn carddav(base_url: &str, auth: Option<SecretString>) {
         &mut client,
         |client| carddav_body(client, &book_id, &card_id, &card_name),
         |client| {
-            if let Err(err) = client.addressbook_delete(&book_id) {
+            if let Err(err) = client
+                .app
+                .carddav_addressbook_delete(&mut client.session, &book_id)
+            {
                 report_leftover("addressbook", &book_id, &err);
             }
         },
@@ -672,10 +808,13 @@ pub fn carddav(base_url: &str, auth: Option<SecretString>) {
 
 /// The body of the full CardDAV flow, everything that runs once the test
 /// addressbook exists. Split out so [`with_cleanup`] can own the teardown.
-fn carddav_body(client: &mut WebdavClientStd, book_id: &str, card_id: &str, card_name: &str) {
+fn carddav_body(client: &mut Live, book_id: &str, card_id: &str, card_name: &str) {
     // --- PROPFIND list (verify creation) ---
 
-    let addressbooks = client.addressbook_list().expect("list addressbooks");
+    let addressbooks = client
+        .app
+        .carddav_addressbook_list(&mut client.session)
+        .expect("list addressbooks");
     assert!(
         addressbooks.iter().any(|b| b.id == book_id),
         "created addressbook {book_id} missing from list"
@@ -689,10 +828,14 @@ fn carddav_body(client: &mut WebdavClientStd, book_id: &str, card_id: &str, card
         ..Default::default()
     };
     client
-        .addressbook_update(&patch)
+        .app
+        .carddav_addressbook_update(&mut client.session, &patch)
         .expect("update addressbook");
 
-    let addressbooks = client.addressbook_list().expect("list addressbooks");
+    let addressbooks = client
+        .app
+        .carddav_addressbook_list(&mut client.session)
+        .expect("list addressbooks");
     let renamed = addressbooks.iter().find(|b| b.id == book_id);
     assert_eq!(
         renamed.and_then(|b| b.display_name.as_deref()),
@@ -703,7 +846,9 @@ fn carddav_body(client: &mut WebdavClientStd, book_id: &str, card_id: &str, card
     // --- PUT create card ---
 
     let created = client
-        .card_create(
+        .app
+        .carddav_card_create(
+            &mut client.session,
             book_id,
             card_name,
             build_vcf(card_id, "io-webdav Test").into_bytes(),
@@ -713,7 +858,8 @@ fn carddav_body(client: &mut WebdavClientStd, book_id: &str, card_id: &str, card
 
     // --- PUT a second card under the same UID (refused, RFC 6352 5.1) ---
 
-    let duplicate = client.card_create(
+    let duplicate = client.app.carddav_card_create(
+        &mut client.session,
         book_id,
         &format!("duplicate-{card_name}"),
         build_vcf(card_id, "io-webdav Test (duplicate)").into_bytes(),
@@ -726,7 +872,12 @@ fn carddav_body(client: &mut WebdavClientStd, book_id: &str, card_id: &str, card
     // --- REPORT list cards (verify present) ---
 
     let cards = client
-        .card_list(book_id, &CarddavCardListOptions::default())
+        .app
+        .carddav_card_list(
+            &mut client.session,
+            book_id,
+            &CarddavCardListOptions::default(),
+        )
         .expect("list cards")
         .cards;
     // NOTE: a card is addressed by its id, i.e. the resource name the server
@@ -739,7 +890,10 @@ fn carddav_body(client: &mut WebdavClientStd, book_id: &str, card_id: &str, card
 
     // --- REPORT enum card refs (ETag-only spine) ---
 
-    let refs = client.card_enum(book_id).expect("enum cards");
+    let refs = client
+        .app
+        .carddav_card_enum(&mut client.session, book_id)
+        .expect("enum cards");
     assert!(
         refs.refs.iter().any(|r| r.id == card_name),
         "created card {card_name} missing from etag-only enumeration"
@@ -748,7 +902,8 @@ fn carddav_body(client: &mut WebdavClientStd, book_id: &str, card_id: &str, card
     // --- REPORT multiget (batch bodies) ---
 
     let fetched = client
-        .card_multiget(book_id, &[card_name])
+        .app
+        .carddav_card_multiget(&mut client.session, book_id, &[card_name])
         .expect("multiget cards")
         .cards;
     assert!(
@@ -761,7 +916,8 @@ fn carddav_body(client: &mut WebdavClientStd, book_id: &str, card_id: &str, card
     // --- REPORT sync-collection (initial sync) ---
 
     let initial = client
-        .card_sync(book_id, None, Default::default())
+        .app
+        .carddav_card_sync(&mut client.session, book_id, None, Default::default())
         .expect("initial sync");
     assert!(
         initial.changed.iter().any(|c| c.href.contains(card_id)),
@@ -771,12 +927,20 @@ fn carddav_body(client: &mut WebdavClientStd, book_id: &str, card_id: &str, card
 
     // --- REPORT sync-collection (unknown token, RFC 6578 section 3.2) ---
 
-    let unknown = client.card_sync(book_id, Some(UNKNOWN_SYNC_TOKEN), Default::default());
+    let unknown = client.app.carddav_card_sync(
+        &mut client.session,
+        book_id,
+        Some(UNKNOWN_SYNC_TOKEN),
+        Default::default(),
+    );
     assert_unknown_token_handled(unknown, card_id);
 
     // --- GET read card ---
 
-    let body = client.card_read(book_id, card_name).expect("read card");
+    let body = client
+        .app
+        .carddav_card_read(&mut client.session, book_id, card_name)
+        .expect("read card");
     assert!(!body.data.is_empty(), "read card returned empty body");
 
     // --- REPORT query by the UID the server holds (RFC 6352 section 10.5) ---
@@ -785,7 +949,8 @@ fn carddav_body(client: &mut WebdavClientStd, book_id: &str, card_id: &str, card
     // rewrite it (Google does).
     let uid = vcard_uid(&body.data);
     let matching = client
-        .card_list(book_id, &uid_filter(&uid))
+        .app
+        .carddav_card_list(&mut client.session, book_id, &uid_filter(&uid))
         .expect("query cards by UID")
         .cards;
     assert!(
@@ -796,7 +961,9 @@ fn carddav_body(client: &mut WebdavClientStd, book_id: &str, card_id: &str, card
     // --- PUT update card ---
 
     client
-        .card_update(
+        .app
+        .carddav_card_update(
+            &mut client.session,
             book_id,
             card_name,
             build_vcf(card_id, "io-webdav Test (updated)").into_bytes(),
@@ -807,7 +974,8 @@ fn carddav_body(client: &mut WebdavClientStd, book_id: &str, card_id: &str, card
     // --- PUT update with the stale ETag (refused, RFC 9110 If-Match) ---
 
     if let Some(stale) = body.etag.as_deref() {
-        let refused = client.card_update(
+        let refused = client.app.carddav_card_update(
+            &mut client.session,
             book_id,
             card_name,
             build_vcf(card_id, "io-webdav Test (stale)").into_bytes(),
@@ -819,13 +987,20 @@ fn carddav_body(client: &mut WebdavClientStd, book_id: &str, card_id: &str, card
     // --- cleanup: DELETE card then collection ---
 
     client
-        .card_delete(book_id, card_name, None)
+        .app
+        .carddav_card_delete(&mut client.session, book_id, card_name, None)
         .expect("delete card");
 
     // --- REPORT sync-collection (incremental sync reports the removal) ---
 
     let delta = client
-        .card_sync(book_id, Some(&sync_token), Default::default())
+        .app
+        .carddav_card_sync(
+            &mut client.session,
+            book_id,
+            Some(&sync_token),
+            Default::default(),
+        )
         .expect("incremental sync");
     assert!(
         delta.vanished.iter().any(|href| href.contains(card_id)),
@@ -866,23 +1041,28 @@ pub fn carddav_cards(
 ) {
     let _ = env_logger::try_init();
     let base = Url::parse(base_url).expect("parse base URL");
-    let mut client = WebdavClientStd::new(base.clone(), auth, Default::default());
+    let mut client = Live::new(base.clone(), auth);
 
     // --- discovery ---
 
     let principal = client
-        .current_user_principal()
+        .app
+        .webdav_current_user_principal(&mut client.session)
         .expect("current-user-principal discovery");
     assert!(!principal.path().is_empty(), "empty principal path");
 
     let home = client
-        .addressbook_home_set()
+        .app
+        .carddav_addressbook_home_set(&mut client.session)
         .expect("addressbook-home-set discovery");
     assert!(!home.path().is_empty(), "empty addressbook home-set path");
 
     // --- PROPFIND list (confirm the target addressbook exists) ---
 
-    let addressbooks = client.addressbook_list().expect("list addressbooks");
+    let addressbooks = client
+        .app
+        .carddav_addressbook_list(&mut client.session)
+        .expect("list addressbooks");
     assert!(
         addressbooks.iter().any(|b| b.id == addressbook_id),
         "target addressbook {addressbook_id} missing from home-set"
@@ -901,7 +1081,9 @@ pub fn carddav_cards(
     // --- PUT create card ---
 
     let created = client
-        .card_create(
+        .app
+        .carddav_card_create(
+            &mut client.session,
             addressbook_id,
             &card_name,
             build_vcf(&card_id, "io-webdav Test").into_bytes(),
@@ -931,7 +1113,11 @@ pub fn carddav_cards(
                 return;
             }
 
-            if let Err(err) = client.card_delete(addressbook_id, &id, None) {
+            if let Err(err) =
+                client
+                    .app
+                    .carddav_card_delete(&mut client.session, addressbook_id, &id, None)
+            {
                 report_leftover("card", &id, &err);
             }
         },
@@ -952,7 +1138,7 @@ struct CarddavCardsBody<'a> {
 impl CarddavCardsBody<'_> {
     /// Runs the body; `deleted` tells the teardown whether the card is
     /// already gone.
-    fn run(self, client: &mut WebdavClientStd, deleted: &mut bool) {
+    fn run(self, client: &mut Live, deleted: &mut bool) {
         let Self {
             addressbook_id,
             card_id,
@@ -964,7 +1150,12 @@ impl CarddavCardsBody<'_> {
         // --- REPORT list cards (verify present) ---
 
         let cards = client
-            .card_list(addressbook_id, &CarddavCardListOptions::default())
+            .app
+            .carddav_card_list(
+                &mut client.session,
+                addressbook_id,
+                &CarddavCardListOptions::default(),
+            )
             .expect("list cards")
             .cards;
         // NOTE: a card is addressed by its id, i.e. the resource name the server
@@ -977,7 +1168,10 @@ impl CarddavCardsBody<'_> {
 
         // --- REPORT enum card refs (ETag-only spine) ---
 
-        let refs = client.card_enum(addressbook_id).expect("enum cards");
+        let refs = client
+            .app
+            .carddav_card_enum(&mut client.session, addressbook_id)
+            .expect("enum cards");
         assert!(
             refs.refs.iter().any(|r| r.id == card_name),
             "created card {card_name} missing from etag-only enumeration"
@@ -986,7 +1180,8 @@ impl CarddavCardsBody<'_> {
         // --- REPORT multiget (batch bodies) ---
 
         let fetched = client
-            .card_multiget(addressbook_id, &[card_name])
+            .app
+            .carddav_card_multiget(&mut client.session, addressbook_id, &[card_name])
             .expect("multiget cards")
             .cards;
         assert!(
@@ -1000,7 +1195,13 @@ impl CarddavCardsBody<'_> {
 
         let sync_token = checkpoint.map(|checkpoint| {
             let created = client
-                .card_sync(addressbook_id, Some(checkpoint), Default::default())
+                .app
+                .carddav_card_sync(
+                    &mut client.session,
+                    addressbook_id,
+                    Some(checkpoint),
+                    Default::default(),
+                )
                 .expect("checkpoint sync");
             assert!(
                 created.changed.iter().any(|c| c.href.contains(card_name)),
@@ -1009,8 +1210,12 @@ impl CarddavCardsBody<'_> {
 
             // --- REPORT sync-collection (unknown token, RFC 6578 section 3.2) ---
 
-            let unknown =
-                client.card_sync(addressbook_id, Some(UNKNOWN_SYNC_TOKEN), Default::default());
+            let unknown = client.app.carddav_card_sync(
+                &mut client.session,
+                addressbook_id,
+                Some(UNKNOWN_SYNC_TOKEN),
+                Default::default(),
+            );
             assert_unknown_token_handled(unknown, card_name);
             created
                 .sync_token
@@ -1020,7 +1225,8 @@ impl CarddavCardsBody<'_> {
         // --- GET read card ---
 
         let body = client
-            .card_read(addressbook_id, card_name)
+            .app
+            .carddav_card_read(&mut client.session, addressbook_id, card_name)
             .expect("read card");
         assert!(!body.data.is_empty(), "read card returned empty body");
 
@@ -1030,7 +1236,8 @@ impl CarddavCardsBody<'_> {
         // rewrite it (Google does).
         let uid = vcard_uid(&body.data);
         let matching = client
-            .card_list(addressbook_id, &uid_filter(&uid))
+            .app
+            .carddav_card_list(&mut client.session, addressbook_id, &uid_filter(&uid))
             .expect("query cards by UID")
             .cards;
         assert!(
@@ -1041,7 +1248,9 @@ impl CarddavCardsBody<'_> {
         // --- PUT update card ---
 
         client
-            .card_update(
+            .app
+            .carddav_card_update(
+                &mut client.session,
                 addressbook_id,
                 card_name,
                 build_vcf(card_id, "io-webdav Test (updated)").into_bytes(),
@@ -1052,7 +1261,8 @@ impl CarddavCardsBody<'_> {
         // --- PUT update with the stale ETag (refused, RFC 9110 If-Match) ---
 
         if let Some(stale) = body.etag.as_deref().filter(|_| if_match) {
-            let refused = client.card_update(
+            let refused = client.app.carddav_card_update(
+                &mut client.session,
                 addressbook_id,
                 card_name,
                 build_vcf(card_id, "io-webdav Test (stale)").into_bytes(),
@@ -1064,7 +1274,8 @@ impl CarddavCardsBody<'_> {
         // --- DELETE card (the removal the next sync must report) ---
 
         client
-            .card_delete(addressbook_id, card_name, None)
+            .app
+            .carddav_card_delete(&mut client.session, addressbook_id, card_name, None)
             .expect("delete card");
         *deleted = true;
 
@@ -1072,7 +1283,13 @@ impl CarddavCardsBody<'_> {
 
         if let Some(sync_token) = sync_token {
             let delta = client
-                .card_sync(addressbook_id, Some(&sync_token), Default::default())
+                .app
+                .carddav_card_sync(
+                    &mut client.session,
+                    addressbook_id,
+                    Some(&sync_token),
+                    Default::default(),
+                )
                 .expect("incremental sync");
             assert!(
                 delta.vanished.iter().any(|href| href.contains(card_name)),
@@ -1161,12 +1378,14 @@ fn vcard_uid(data: &[u8]) -> String {
 pub fn caldav_move(base_url: &str, auth: Option<SecretString>) {
     let _ = env_logger::try_init();
     let base = Url::parse(base_url).expect("parse base URL");
-    let mut client = WebdavClientStd::new(base.clone(), auth, Default::default());
+    let mut client = Live::new(base.clone(), auth);
     client
-        .current_user_principal()
+        .app
+        .webdav_current_user_principal(&mut client.session)
         .expect("current-user-principal discovery");
     client
-        .calendar_home_set()
+        .app
+        .caldav_calendar_home_set(&mut client.session)
         .expect("calendar-home-set discovery");
 
     let ts = unique_suffix();
@@ -1187,7 +1406,10 @@ pub fn caldav_move(base_url: &str, auth: Option<SecretString>) {
                     components: ["VEVENT".to_owned(), "VTODO".to_owned()].into(),
                     ..Default::default()
                 };
-                client.calendar_create(&calendar).expect("create calendar");
+                client
+                    .app
+                    .caldav_calendar_create(&mut client.session, &calendar)
+                    .expect("create calendar");
                 created.push(id.clone());
             }
 
@@ -1197,27 +1419,38 @@ pub fn caldav_move(base_url: &str, auth: Option<SecretString>) {
                  SUMMARY:io-webdav move\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
             );
             let put = client
-                .item_create(&source, &item_name, ics.into_bytes())
+                .app
+                .caldav_item_create(&mut client.session, &source, &item_name, ics.into_bytes())
                 .expect("create item");
 
             let moved = client
-                .item_move(&source, &put.id, &target, put.etag.as_deref())
+                .app
+                .caldav_item_move(
+                    &mut client.session,
+                    &source,
+                    &put.id,
+                    &target,
+                    put.etag.as_deref(),
+                )
                 .expect("move item");
             assert_eq!(moved.id, put.id, "a moved item keeps its id");
 
             let read = client
-                .item_read(&target, &moved.id)
+                .app
+                .caldav_item_read(&mut client.session, &target, &moved.id)
                 .expect("read moved item");
             assert!(
                 String::from_utf8_lossy(&read.data).contains("SUMMARY:io-webdav move"),
                 "moved item lost its body"
             );
-            let left = client.item_read(&source, &put.id);
+            let left = client
+                .app
+                .caldav_item_read(&mut client.session, &source, &put.id);
             assert!(left.is_err(), "the source still holds the moved item");
         },
         |(client, created)| {
             for id in created.iter() {
-                if let Err(err) = client.calendar_delete(id) {
+                if let Err(err) = client.app.caldav_calendar_delete(&mut client.session, id) {
                     report_leftover("calendar", id, &err);
                 }
             }

@@ -14,27 +14,37 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! # #[cfg(feature = "std")]
+//! # #[cfg(feature = "client")]
 //! # fn main() {
+//! use io_free::run::Run;
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, std::WebdavClientStd},
+//!     client::WebdavSession,
 //!     rfc4791::item::update::caldav_item_update,
 //! };
-//! use url::Url;
+//! # io_free::app! {
+//! #     net: io_free_hosts::net::std;
+//! #     env: io_free_hosts::env::std;
+//! # }
+//! # let view = io_free_hosts::net::view::NetView::default();
+//! # let mut app = App::new(&view);
 //!
-//! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let opts = Default::default();
-//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
+//! let base_url = "https://dav.example.org/".parse().unwrap();
+//! let mut session = WebdavSession::new(base_url, None);
 //!
 //! let calendar = "/dav/calendars/alice/work/";
 //! let ical = b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".to_vec();
-//! let update = caldav_item_update(
-//!     IO, &base_url, None, "io-webdav", calendar, "event-1.ics", ical,
-//!     Some("etag-1"),
-//! );
-//! println!("{:?}", client.run(update).unwrap().etag);
+//! let update = app.run(|io| {
+//!     session.run(io, async |http, base, auth, ua| {
+//!         caldav_item_update(
+//!             http, base, auth, ua,
+//!             calendar, "event-1.ics", ical, Some("etag-1"),
+//!         )
+//!         .await
+//!     })
+//! });
+//! println!("{:?}", update.unwrap().etag);
 //! # }
-//! # #[cfg(not(feature = "std"))]
+//! # #[cfg(not(feature = "client"))]
 //! # fn main() {}
 //! ```
 

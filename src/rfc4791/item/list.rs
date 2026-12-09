@@ -9,26 +9,33 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! # #[cfg(feature = "std")]
+//! # #[cfg(feature = "client")]
 //! # fn main() {
+//! use io_free::run::Run;
 //! use io_webdav::{
-//!     client::{IO, WebdavClient, std::WebdavClientStd},
+//!     client::WebdavSession,
 //!     rfc4791::item::list::caldav_item_list,
 //! };
-//! use url::Url;
+//! # io_free::app! {
+//! #     net: io_free_hosts::net::std;
+//! #     env: io_free_hosts::env::std;
+//! # }
+//! # let view = io_free_hosts::net::view::NetView::default();
+//! # let mut app = App::new(&view);
 //!
-//! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let opts = Default::default();
-//! let mut client = WebdavClientStd::new(base_url.clone(), None, opts);
+//! let base_url = "https://dav.example.org/".parse().unwrap();
+//! let mut session = WebdavSession::new(base_url, None);
 //!
 //! let calendar = "/dav/calendars/alice/work/";
-//! let coroutine = caldav_item_list(
-//!     IO, &base_url, None, "io-webdav", calendar, "VEVENT",
-//! );
-//! let list = client.run(coroutine).unwrap();
+//! let coroutine = app.run(|io| {
+//!     session.run(io, async |http, base, auth, ua| {
+//!         caldav_item_list(http, base, auth, ua, calendar, "VEVENT").await
+//!     })
+//! });
+//! let list = coroutine.unwrap();
 //! println!("{} items", list.items.len());
 //! # }
-//! # #[cfg(not(feature = "std"))]
+//! # #[cfg(not(feature = "client"))]
 //! # fn main() {}
 //! ```
 

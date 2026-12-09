@@ -2,10 +2,10 @@
 
 WebDAV client and server library for Rust
 
-This library is composed of 2 feature-gated layers:
+This library is composed of 2 layers, all no_std, behind the `client` feature (enabled by default):
 
-- Low-level **I/O-free** coroutines on [io-free](https://github.com/pimalaya/io-free): no_std `async fn`s asking io-http's `HttpSend` of their host, plus the `WebdavClient` and `WebdavClientAsync` trait pair an application implements on its own host (`client` feature)
-- High-level **std client**: a blocking client over io-http's `HttpClientStd`, one connection per origin, TCP and TLS handled for you (`std` feature)
+- Low-level **I/O-free** coroutines on [io-free](https://github.com/pimalaya/io-free): `async fn`s containing the whole WebDAV, CalDAV and CardDAV logic, each request one io-http `HttpSend` that the host answers, usable anywhere
+- High-level **commands**: `WebdavRun` and `WebdavRunAsync`, io-free's runners extended with one command per operation, called on the application's `app!` catalogue with a `WebdavSession` lent from command to command; the sockets, TLS and proxy belong to its net module ([io-free-hosts](https://github.com/pimalaya/io-free-hosts) ships one)
 
 ## Table of contents
 
@@ -24,10 +24,10 @@ This library is composed of 2 feature-gated layers:
 - **I/O-free coroutines**: no_std `async fn`s, usable from any blocking or async runtime, over io-http's layer or an HTTP stack of the application's own.
 - **CalDAV**: calendar collections and calendar object resources, items moved between calendars, with discovery of the calendar home set.
 - **CardDAV**: address book collections and contact cards, with discovery of the address book home set.
-- **Discovery**: current-user-principal lookup and home-set resolution, a redirect asked of the host to decide (proposing to stop) instead of followed.
+- **Discovery**: current-user-principal lookup and home-set resolution, a redirect decided by the session (stopping by default) instead of followed.
 - **Incremental sync**: collection synchronization with sync tokens, batch multiget and ETag-only enumeration for change detection, on both calendars and address books.
 - **Authentication**: any `Authorization` header value (HTTP Basic, Bearer), held as a secret.
-- **Std client**: blocking client on pimalaya-stream, reopening a connection the server closed; the application picks the TLS provider on pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`).
+- **Commands** (requires `client` feature): `WebdavRun` and `WebdavRunAsync`, every operation as a command of the application's catalogue, the connections of a session kept alive and reopened once the server closed them. The crate ships no client and picks no TLS provider: the catalogue's net module connects.
 - **Server side** (`server` feature): session-free parsers for request bodies and WebDAV headers, plus multistatus and `DAV:error` writers, for a server that owns its HTTP stack.
 
 > [!TIP]
@@ -52,6 +52,28 @@ This library is composed of 2 feature-gated layers:
 [6638]: https://www.rfc-editor.org/rfc/rfc6638
 
 ## Usage
+
+An application declares its catalogue once with io-free's `app!`, then calls the commands of `WebdavRun` on it, lending each a `WebdavSession` that holds the base URL, the credential, what discovery cached and the connections kept from command to command:
+
+```rust,ignore
+use io_free_hosts::net::view::NetView;
+use io_webdav::client::{WebdavRun, WebdavSession};
+
+io_free::app! {
+    net: io_free_hosts::net::std;
+    env: io_free_hosts::env::std;
+}
+
+let view = NetView::default();
+let mut app = App::new(&view);
+let mut session = WebdavSession::new(base_url, Some(http_auth));
+
+app.caldav_calendar_home_set(&mut session)?;
+let calendars = app.caldav_calendar_list(&mut session)?;
+let items = app.caldav_item_list(&mut session, "personal", "VEVENT")?;
+```
+
+An async catalogue (`app_async!`) runs the same commands through `WebdavRunAsync`, each a `Send` future. Any other coroutine of the crate runs through `WebdavSession::run` inside `app.run`.
 
 See documentation at [docs.rs](https://docs.rs/io-webdav/latest/io_webdav).
 
