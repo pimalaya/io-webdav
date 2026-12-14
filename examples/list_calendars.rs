@@ -1,9 +1,9 @@
 //! # List calendars
 //!
 //! List the calendars of a CalDAV account with the commands of `WebdavRun`,
-//! on an `app!` catalogue over io-free-hosts' std modules.
+//! on an `app!` catalogue over io-net-std and io-env-std.
 //!
-//! The crate picks no TLS provider: this example takes io-free-hosts'
+//! The crate picks no TLS provider: this example takes io-net-std's
 //! `rustls-ring` through the dev-dependencies, so the session opens
 //! `https://` URLs end-to-end.
 //!
@@ -18,15 +18,15 @@
 
 use std::{env, sync::Arc};
 
-use io_free_hosts::net::view::NetView;
 use io_http::rfc7617::basic::HttpAuthBasic;
+use io_net_std::view::NetView;
 use io_webdav::client::{WebdavRun, WebdavSession};
 use secrecy::SecretString;
 use url::Url;
 
 io_free::app! {
-    net: io_free_hosts::net::std;
-    env: io_free_hosts::env::std;
+    net: io_net_std;
+    env: io_env_std;
 }
 
 /// The application's configuration: the net view alone, shared with the

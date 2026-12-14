@@ -8,16 +8,14 @@
 
 mod common;
 
-use io_free::{
-    net::{
-        NetError,
-        connect::{NetEndpoint, NetProfile},
-    },
-    run::Run,
-};
+use io_free::run::Run;
 use io_http::{
     coroutine::{HttpRedirectDecideParams, HttpRedirectDecision, HttpSendError},
     rfc9112::send::Http11SendError,
+};
+use io_net::{
+    NetError,
+    connect::{NetEndpoint, NetProfile},
 };
 use io_webdav::{
     client::{WebdavRun, WebdavRunAsync, WebdavSession, error::WebdavClientError},

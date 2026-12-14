@@ -8,7 +8,7 @@
 //! [io-free](https://github.com/pimalaya/io-free): every request is a plain
 //! `async fn` asking io-http's `HttpSend` of its host instead of performing
 //! I/O itself (the request goes up, an owned response comes back). Who
-//! answers it is the application's choice: io-http's layer over io-free's
+//! answers it is the application's choice: io-http's layer over io-net's
 //! network requests, one connection per origin, or an HTTP stack of its own.
 //!
 //! The crate ships no client: the commands of `client::WebdavRun` and
@@ -21,12 +21,12 @@
 //! # fn main() {
 //! use std::sync::Arc;
 //!
-//! use io_free_hosts::net::view::NetView;
+//! use io_net_std::view::NetView;
 //! use io_webdav::client::{WebdavRun, WebdavSession};
 //!
 //! io_free::app! {
-//!     net: io_free_hosts::net::std;
-//!     env: io_free_hosts::env::std;
+//!     net: io_net_std;
+//!     env: io_env_std;
 //! }
 //!
 //! /// The application's configuration, sharing its net view.
@@ -61,10 +61,10 @@
 //! The vocabulary (namespaces, properties, hrefs and ids, the multistatus
 //! parsers and the request body builders) is always compiled. `client`, on by
 //! default, adds the coroutines and the commands with their session, with
-//! io-free, io-http's `client` feature and secrecy. `server` adds the `server`
-//! module: request body and header parsers plus multistatus and error body
-//! writers, for a server that owns its HTTP stack. The crate picks no TLS
-//! provider: the application's net module does.
+//! io-free, io-net, io-http's `client` feature and secrecy. `server` adds the
+//! `server` module: request body and header parsers plus multistatus and
+//! error body writers, for a server that owns its HTTP stack. The crate picks
+//! no TLS provider: the application's net module does.
 //!
 //! ## Layout: one folder per RFC
 //!

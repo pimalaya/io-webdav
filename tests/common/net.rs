@@ -9,15 +9,14 @@ use std::collections::VecDeque;
 
 use io_free::{
     app::{self, Serve, ServeAsync},
-    buffer::HostBuffers,
-    net::{
-        Handle, Net, NetClose, NetError, NetIo, NetRead, NetWrite, NetYield,
-        connect::{NetConnect, NetConnectTo},
-        tls::NetTlsUpgrade,
-    },
+    buffer::{Handle, HostBuffers},
     pump::Answer,
-    slot,
     vocab::Yields,
+};
+use io_net::{
+    Net, NetAnswer, NetClose, NetError, NetIo, NetRead, NetSlot, NetWrite, NetYield,
+    connect::{NetConnect, NetConnectTo},
+    tls::NetTlsUpgrade,
 };
 
 /// The handle every connection gets.
@@ -92,8 +91,7 @@ impl<V: NetIo> Serve<Net, V> for NetWire {
                 self.written.extend_from_slice(&params.bytes);
                 answer.reply(<V as Yields<NetWrite>>::reply(Ok(())));
             }
-            NetYield::Close(handle) => {
-                answer.buffers().remove(handle);
+            NetYield::Close(_) => {
                 answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
             }
             NetYield::Read(params) => {
@@ -141,4 +139,4 @@ pub fn refused(reason: &'static str) -> NetError {
 pub type Module<'a> = NetWire;
 
 /// Its slot.
-pub type Slot = slot::Net;
+pub type Slot = NetSlot;

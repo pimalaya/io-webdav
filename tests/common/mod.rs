@@ -7,7 +7,7 @@
 //! against canned HTTP responses, through io-http's layer on a test
 //! catalogue over the [`net`] module when a test scripts the bytes a server
 //! sends ([`script::exchange`], [`script::Wire`]). The live provider
-//! helpers live in [`live`], on a catalogue over io-free-hosts.
+//! helpers live in [`live`], on a catalogue over io-net-std and io-env-std.
 //!
 //! Each integration test compiles this module on its own and only exercises a
 //! subset of these helpers, so the rest end up flagged as dead code; suppress

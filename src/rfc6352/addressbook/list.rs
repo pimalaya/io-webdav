@@ -15,12 +15,12 @@
 //!     rfc6352::addressbook::list::carddav_addressbook_list,
 //! };
 //! # io_free::app! {
-//! #     net: io_free_hosts::net::std;
-//! #     env: io_free_hosts::env::std;
+//! #     net: io_net_std;
+//! #     env: io_env_std;
 //! # }
-//! # struct Config(std::sync::Arc<io_free_hosts::net::view::NetView>);
-//! # impl AsRef<std::sync::Arc<io_free_hosts::net::view::NetView>> for Config {
-//! #     fn as_ref(&self) -> &std::sync::Arc<io_free_hosts::net::view::NetView> {
+//! # struct Config(std::sync::Arc<io_net_std::view::NetView>);
+//! # impl AsRef<std::sync::Arc<io_net_std::view::NetView>> for Config {
+//! #     fn as_ref(&self) -> &std::sync::Arc<io_net_std::view::NetView> {
 //! #         &self.0
 //! #     }
 //! # }

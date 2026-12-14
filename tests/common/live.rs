@@ -3,7 +3,8 @@
 //! Live provider helpers.
 //!
 //! Each provider test runs the commands of `WebdavRun` on a [`Live`]
-//! catalogue over io-free-hosts against a live CalDAV / CardDAV server.
+//! catalogue over io-net-std and io-env-std against a live CalDAV / CardDAV
+//! server.
 //! Call [`caldav`] for a full calendar CRUD flow and [`carddav`] for a full
 //! addressbook CRUD flow.
 //!
@@ -67,11 +68,11 @@ use std::{
 };
 
 use io_free::run::Run;
-use io_free_hosts::net::view::NetView;
 use io_http::{
     client::HttpRun, layer::HttpLayer, rfc6750::bearer::HttpAuthBearer,
     rfc8615::well_known::http_well_known_request, rfc9110::send::HttpRedirect,
 };
+use io_net_std::view::NetView;
 use io_webdav::{
     client::{WebdavRun, WebdavSession, error::WebdavClientError},
     rfc4791::calendar::{CaldavCalendar, CaldavCalendarPatch},
@@ -96,11 +97,11 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 const UNKNOWN_SYNC_TOKEN: &str = "http://io-webdav.invalid/sync/0";
 
 io_free::app! {
-    net: io_free_hosts::net::std;
-    env: io_free_hosts::env::std;
+    net: io_net_std;
+    env: io_env_std;
 }
 
-/// A catalogue over io-free-hosts' std modules, and the session its
+/// A catalogue over io-net-std and io-env-std, and the session its
 /// commands are lent, as a consumer holds them.
 pub struct Live {
     /// The catalogue answering the network requests.

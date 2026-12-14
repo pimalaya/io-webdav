@@ -73,7 +73,7 @@
 mod common;
 use std::{borrow::Cow, env, fs, sync::Arc, time::Duration};
 
-use io_free_hosts::net::view::NetView;
+use io_net_std::view::NetView;
 use io_oauth::{
     client::{Oauth20Run, Oauth20Session},
     rfc7523::{
@@ -103,9 +103,9 @@ const DEFAULT_SUBJECT: &str = "google@pimalaya.org";
 /// too.
 mod oauth {
     io_free::app! {
-        net: io_free_hosts::net::std;
-        env: io_free_hosts::env::std;
-        time: io_free_hosts::time::std;
+        net: io_net_std;
+        env: io_env_std;
+        time: io_time_std;
     }
 }
 

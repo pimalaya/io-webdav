@@ -5,7 +5,7 @@ WebDAV client and server library for Rust
 This library is composed of 2 layers, all no_std, behind the `client` feature (enabled by default):
 
 - Low-level **I/O-free** coroutines on [io-free](https://github.com/pimalaya/io-free): `async fn`s containing the whole WebDAV, CalDAV and CardDAV logic, each request one io-http `HttpSend` that the host answers, usable anywhere
-- High-level **commands**: `WebdavRun` and `WebdavRunAsync`, io-free's runners extended with one command per operation, called on the application's `app!` catalogue with a `WebdavSession` lent from command to command; the sockets, TLS and proxy belong to its net module ([io-free-hosts](https://github.com/pimalaya/io-free-hosts) ships one)
+- High-level **commands**: `WebdavRun` and `WebdavRunAsync`, io-free's runners extended with one command per operation, called on the application's `app!` catalogue with a `WebdavSession` lent from command to command; the sockets, TLS and proxy belong to its net module ([io-net-std](https://github.com/pimalaya/io-net-std) ships one)
 
 ## Table of contents
 
@@ -58,12 +58,12 @@ An application declares its catalogue once with io-free's `app!`, then calls the
 ```rust,ignore
 use std::sync::Arc;
 
-use io_free_hosts::net::view::NetView;
+use io_net_std::view::NetView;
 use io_webdav::client::{WebdavRun, WebdavSession};
 
 io_free::app! {
-    net: io_free_hosts::net::std;
-    env: io_free_hosts::env::std;
+    net: io_net_std;
+    env: io_env_std;
 }
 
 /// The application's configuration, sharing its net view.
