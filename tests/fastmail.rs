@@ -15,6 +15,8 @@ mod common;
 
 use std::env;
 
+use crate::common::{basic_auth, live};
+
 /// Full CalDAV calendar/event CRUD against Fastmail.
 #[test]
 #[ignore = "requires FASTMAIL_{EMAIL,APP_PASSWORD} env vars and --ignored"]
@@ -22,9 +24,9 @@ fn caldav() {
     let email = env::var("FASTMAIL_EMAIL").expect("FASTMAIL_EMAIL not set");
     let password = env::var("FASTMAIL_APP_PASSWORD").expect("FASTMAIL_APP_PASSWORD not set");
 
-    common::live::caldav(
+    live::caldav(
         "https://caldav.fastmail.com/dav/",
-        Some(common::basic_auth(&email, &password)),
+        Some(basic_auth(&email, &password)),
     );
 }
 
@@ -35,9 +37,9 @@ fn caldav() {
 fn caldav_move() {
     let email = env::var("FASTMAIL_EMAIL").expect("FASTMAIL_EMAIL not set");
     let password = env::var("FASTMAIL_APP_PASSWORD").expect("FASTMAIL_APP_PASSWORD not set");
-    common::live::caldav_move(
+    live::caldav_move(
         "https://caldav.fastmail.com/dav/",
-        Some(common::basic_auth(&email, &password)),
+        Some(basic_auth(&email, &password)),
     );
 }
 
@@ -48,8 +50,8 @@ fn carddav() {
     let email = env::var("FASTMAIL_EMAIL").expect("FASTMAIL_EMAIL not set");
     let password = env::var("FASTMAIL_APP_PASSWORD").expect("FASTMAIL_APP_PASSWORD not set");
 
-    common::live::carddav(
+    live::carddav(
         "https://carddav.fastmail.com/dav/",
-        Some(common::basic_auth(&email, &password)),
+        Some(basic_auth(&email, &password)),
     );
 }

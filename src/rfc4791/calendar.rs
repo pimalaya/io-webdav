@@ -275,3 +275,76 @@ pub fn calendar_query_body(props: &[WebdavProperty], comp_filter: &str) -> Vec<u
     );
     report_query_body(CALENDAR_QUERY, &[CALDAV], props, &filter)
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::{string::ToString, vec};
+
+    use crate::{rfc4791::calendar::*, rfc4918::GETETAG};
+
+    #[test]
+    fn property_set_keeps_only_the_present_fields() {
+        let calendar = CaldavCalendar {
+            id: "personal".into(),
+            display_name: Some("Personal".into()),
+            color: Some("#ff0000".into()),
+            description: Some("Main calendar".into()),
+            ..Default::default()
+        };
+        let set = property_set(&calendar);
+        assert_eq!(set.len(), 3);
+        assert_eq!(set[0], (DISPLAYNAME, WebdavPropValue::Text("Personal")));
+
+        assert!(property_set(&CaldavCalendar::default()).is_empty());
+    }
+
+    #[test]
+    fn property_set_carries_the_time_zone_and_the_component_set() {
+        // NOTE: both are read back by a listing, so both have to be writable,
+        // or a calendar cannot be round-tripped through create.
+        let calendar = CaldavCalendar {
+            id: "personal".into(),
+            components: ["VEVENT".to_string(), "VTODO".to_string()].into(),
+            tz: Some("BEGIN:VTIMEZONE\r\nEND:VTIMEZONE".into()),
+            ..Default::default()
+        };
+        let body = mkcalendar_body(&property_set(&calendar));
+        let xml = core::str::from_utf8(&body).unwrap();
+        assert!(xml.contains("<C:calendar-timezone>BEGIN:VTIMEZONE"));
+        // NOTE: the component set is markup, not text: escaping it would leave
+        // the server with a property whose value is a literal string.
+        assert!(xml.contains(
+        "<C:supported-calendar-component-set><C:comp name=\"VEVENT\"/><C:comp name=\"VTODO\"/></C:supported-calendar-component-set>"
+    ));
+    }
+
+    #[test]
+    fn mkcalendar_body_roots_at_the_caldav_element() {
+        let body = mkcalendar_body(&[(DISPLAYNAME, WebdavPropValue::Text("Work"))]);
+        let xml = core::str::from_utf8(&body).unwrap();
+        assert!(xml.contains("<C:mkcalendar"));
+        assert!(xml.contains("<D:displayname>Work</D:displayname>"));
+    }
+
+    #[test]
+    fn calendar_query_body_nests_the_component_filter() {
+        let body = calendar_query_body(&[GETETAG], "<C:comp-filter name=\"VEVENT\" />");
+        let xml = core::str::from_utf8(&body).unwrap();
+        assert!(xml.contains(
+        "<C:filter><C:comp-filter name=\"VCALENDAR\"><C:comp-filter name=\"VEVENT\" /></C:comp-filter></C:filter>"
+    ));
+    }
+
+    #[test]
+    fn calendar_multiget_body_lists_escaped_hrefs() {
+        let hrefs = vec![
+            "/dav/calendars/personal/event-1.ics".to_string(),
+            "/dav/calendars/personal/a&b.ics".to_string(),
+        ];
+        let body = calendar_multiget_body(&hrefs, &[GETETAG]);
+        let xml = core::str::from_utf8(&body).unwrap();
+        assert!(xml.contains("<C:calendar-multiget"));
+        assert!(xml.contains("<D:href>/dav/calendars/personal/event-1.ics</D:href>"));
+        assert!(xml.contains("<D:href>/dav/calendars/personal/a&amp;b.ics</D:href>"));
+    }
+}

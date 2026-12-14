@@ -71,8 +71,10 @@
 //!   the UID read back from the server.
 
 mod common;
-use std::{borrow::Cow, env, fs, sync::Arc, time::Duration};
 
+use std::{borrow::Cow, env, fs, process, sync::Arc, time::Duration};
+
+use io_http::coroutine::HttpRedirectDecision;
 use io_net_std::view::NetView;
 use io_oauth::{
     client::{Oauth20Run, Oauth20Session},
@@ -86,7 +88,10 @@ use secrecy::ExposeSecret;
 use serde::Deserialize;
 use url::Url;
 
-use crate::common::live::{CarddavCardsChecks, Config, Live};
+use crate::common::{
+    bearer_auth,
+    live::{CarddavCardsChecks, Config, Live, caldav_items, carddav_cards, google_carddav_base},
+};
 
 /// The scope CalDAV needs whole: its narrowed forms are refused with a 403.
 const CALDAV_SCOPES: [&str; 1] = ["https://www.googleapis.com/auth/calendar"];
@@ -102,7 +107,9 @@ const DEFAULT_SUBJECT: &str = "google@pimalaya.org";
 /// The catalogue minting a token: the OAuth commands ask the time module
 /// too.
 mod oauth {
-    io_free::app! {
+    use io_free::app;
+
+    app! {
         net: io_net_std;
         env: io_env_std;
         time: io_time_std;
@@ -116,9 +123,9 @@ mod oauth {
 fn caldav() {
     let calendar_id = env::var("GOOGLE_CALENDAR_ID").unwrap_or("events".into());
 
-    common::live::caldav_items(
+    caldav_items(
         "https://apidata.googleusercontent.com/caldav/v2/",
-        Some(common::bearer_auth(&token(None, &CALDAV_SCOPES))),
+        Some(bearer_auth(&token(None, &CALDAV_SCOPES))),
         &calendar_id,
     );
 }
@@ -146,7 +153,7 @@ fn caldav_secondary_calendars() {
     };
 
     let base = Url::parse("https://apidata.googleusercontent.com/caldav/v2/").unwrap();
-    let auth = common::bearer_auth(&token(None, &CALDAV_SCOPES));
+    let auth = bearer_auth(&token(None, &CALDAV_SCOPES));
     let mut client = Live::new(base, Some(auth));
     client
         .app
@@ -177,7 +184,7 @@ fn caldav_secondary_calendars() {
     );
     assert_ne!(source.id, target.id);
 
-    let uid = format!("io-webdav-{}", std::process::id());
+    let uid = format!("io-webdav-{}", process::id());
     let ics = format!(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//io-webdav//tests//EN\r\n\
          BEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20261029T080000Z\r\n\
@@ -241,19 +248,47 @@ fn carddav() {
     let token = token(Some(&subject()), &CARDDAV_SCOPES);
     let addressbook_id = env::var("GOOGLE_ADDRESSBOOK_ID").unwrap_or("default".into());
 
-    let base = common::live::google_carddav_base(&token);
+    let base = google_carddav_base(&token);
     // NOTE: Google answers sync-collection but reports neither the creation
     // nor the removal of a card made over CardDAV, and applies a stale
     // If-Match update instead of refusing it with 412.
-    common::live::carddav_cards(
+    carddav_cards(
         base.as_str(),
-        Some(common::bearer_auth(&token)),
+        Some(bearer_auth(&token)),
         &addressbook_id,
         CarddavCardsChecks {
             sync: false,
             if_match: false,
         },
     );
+}
+
+/// The session itself discovers the CardDAV home set from
+/// `.well-known/carddav`: Google answers the authenticated PROPFIND with a
+/// 301 on its own origin, which the session follows with the credential,
+/// then goes on at the principal on its base URL.
+#[test]
+#[ignore = "requires GOOGLE_ACCESS_TOKEN or a service account key, and --ignored"]
+fn carddav_discovery_follows_the_well_known_redirect() {
+    let token = token(Some(&subject()), &CARDDAV_SCOPES);
+    let base = Url::parse("https://www.googleapis.com/.well-known/carddav").unwrap();
+    let mut client = Live::new(base, Some(bearer_auth(&token)));
+    client.session.redirect_decide = |params| {
+        if params.same_origin {
+            HttpRedirectDecision::FollowWithAuth
+        } else {
+            params.proposed
+        }
+    };
+
+    let home = client
+        .app
+        .carddav_addressbook_home_set(&mut client.session)
+        .expect("discovery through the well-known redirect");
+
+    assert_eq!(home.host_str(), Some("www.googleapis.com"));
+    let principal = client.session.principal_url.as_ref().unwrap();
+    assert_eq!(principal.host_str(), Some("www.googleapis.com"));
 }
 
 /// The delegated user whose contacts the CardDAV test borrows.

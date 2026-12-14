@@ -1,8 +1,7 @@
 //! # CardDAV
 //!
-//! Offline coverage of the CardDAV layer (RFC 6352): the addressbook and card
-//! vocabularies, the request-body helpers and every coroutine, resumed against
-//! scripted HTTP response bytes.
+//! The coroutines of the CardDAV layer (RFC 6352), each driven by hand,
+//! every HTTP request answered in process with a canned response.
 
 #![cfg(feature = "client")]
 
@@ -12,32 +11,23 @@ use core::num::NonZeroU32;
 
 use std::{collections::BTreeSet, sync::OnceLock};
 
-use io_http::coroutine::HttpRedirectDecision;
+use io_http::{coroutine::HttpRedirectDecision, rfc9110::response::HttpResponse};
 use io_webdav::{
-    rfc4918::{
-        DISPLAYNAME, GETETAG, WebdavPropFailure, WebdavPropValue, send::WebdavSendError,
-        typed::WebdavUnreadableEntry,
-    },
+    rfc4918::{WebdavPropFailure, send::WebdavSendError, typed::WebdavUnreadableEntry},
     rfc6352::{
         addressbook::{
-            CarddavAddressbook, CarddavAddressbookPatch, addressbook_multiget_body,
-            addressbook_query_body, create::carddav_addressbook_create,
+            CarddavAddressbook, CarddavAddressbookPatch, create::carddav_addressbook_create,
             delete::carddav_addressbook_delete, home_set::carddav_addressbook_home_set,
-            list::carddav_addressbook_list, property_set, update::carddav_addressbook_update,
+            list::carddav_addressbook_list, update::carddav_addressbook_update,
         },
         card::{
             create::carddav_card_create,
             delete::carddav_card_delete,
             enumerate::carddav_card_enum,
-            join_path,
             list::{CarddavCardListOptions, carddav_card_list},
             multiget::carddav_card_multiget,
             read::carddav_card_read,
             update::carddav_card_update,
-        },
-        filter::{
-            CarddavFilter, CarddavFilterTest, CarddavMatchType, CarddavParamCond,
-            CarddavParamFilter, CarddavPropCond, CarddavPropFilter, CarddavTextMatch,
         },
     },
 };
@@ -126,168 +116,6 @@ fn base() -> &'static Url {
 fn every_card() -> &'static CarddavCardListOptions {
     static OPTS: OnceLock<CarddavCardListOptions> = OnceLock::new();
     OPTS.get_or_init(CarddavCardListOptions::default)
-}
-
-// --- vocabulary and body helpers ---
-
-#[test]
-fn property_set_keeps_only_the_present_fields() {
-    let addressbook = CarddavAddressbook {
-        id: "contacts".into(),
-        display_name: Some("Contacts".into()),
-        color: Some("#0000ff".into()),
-        description: Some("Main addressbook".into()),
-        ..Default::default()
-    };
-    let set = property_set(&addressbook);
-    assert_eq!(set.len(), 3);
-    assert_eq!(set[0], (DISPLAYNAME, WebdavPropValue::Text("Contacts")));
-
-    assert!(property_set(&CarddavAddressbook::default()).is_empty());
-}
-
-#[test]
-fn addressbook_query_body_carries_the_allof_filter() {
-    let body = addressbook_query_body(&[GETETAG], &CarddavFilter::default(), None);
-    let xml = core::str::from_utf8(&body).unwrap();
-    assert!(xml.contains("<C:addressbook-query"));
-    assert!(xml.contains("<C:filter test=\"allof\"></C:filter></C:addressbook-query>"));
-}
-
-#[test]
-fn addressbook_query_body_serializes_the_filter_then_the_limit() {
-    let filter = CarddavFilter {
-        test: CarddavFilterTest::AnyOf,
-        props: vec![
-            CarddavPropFilter {
-                name: "EMAIL".into(),
-                test: CarddavFilterTest::AllOf,
-                cond: CarddavPropCond::Match {
-                    texts: vec![CarddavTextMatch {
-                        value: "a&b<c>".into(),
-                        negate: true,
-                        collation: Some("i;\"octet\"".into()),
-                        ..Default::default()
-                    }],
-                    params: vec![],
-                },
-            },
-            CarddavPropFilter {
-                name: "NICKNAME".into(),
-                test: CarddavFilterTest::AnyOf,
-                cond: CarddavPropCond::IsNotDefined,
-            },
-            CarddavPropFilter {
-                name: "TEL".into(),
-                test: CarddavFilterTest::AnyOf,
-                cond: CarddavPropCond::Match {
-                    texts: vec![],
-                    params: vec![
-                        CarddavParamFilter {
-                            name: "PREF".into(),
-                            cond: None,
-                        },
-                        CarddavParamFilter {
-                            name: "X-SKIP".into(),
-                            cond: Some(CarddavParamCond::IsNotDefined),
-                        },
-                        CarddavParamFilter {
-                            name: "TYPE".into(),
-                            cond: Some(CarddavParamCond::TextMatch(CarddavTextMatch {
-                                value: "cell".into(),
-                                match_type: CarddavMatchType::Equals,
-                                ..Default::default()
-                            })),
-                        },
-                    ],
-                },
-            },
-            CarddavPropFilter {
-                name: "FN".into(),
-                test: CarddavFilterTest::AnyOf,
-                cond: CarddavPropCond::Match {
-                    texts: vec![
-                        CarddavTextMatch {
-                            value: "jo".into(),
-                            match_type: CarddavMatchType::StartsWith,
-                            ..Default::default()
-                        },
-                        CarddavTextMatch {
-                            value: "doe".into(),
-                            match_type: CarddavMatchType::EndsWith,
-                            ..Default::default()
-                        },
-                    ],
-                    params: vec![],
-                },
-            },
-        ],
-    };
-
-    let body = addressbook_query_body(&[GETETAG], &filter, NonZeroU32::new(10));
-    let xml = core::str::from_utf8(&body).unwrap();
-
-    let expected = concat!(
-        "<C:filter test=\"anyof\">",
-        "<C:prop-filter name=\"EMAIL\" test=\"allof\">",
-        "<C:text-match collation=\"i;&quot;octet&quot;\" negate-condition=\"yes\" ",
-        "match-type=\"contains\">a&amp;b&lt;c&gt;</C:text-match>",
-        "</C:prop-filter>",
-        "<C:prop-filter name=\"NICKNAME\" test=\"anyof\"><C:is-not-defined/></C:prop-filter>",
-        "<C:prop-filter name=\"TEL\" test=\"anyof\">",
-        "<C:param-filter name=\"PREF\"/>",
-        "<C:param-filter name=\"X-SKIP\"><C:is-not-defined/></C:param-filter>",
-        "<C:param-filter name=\"TYPE\">",
-        "<C:text-match match-type=\"equals\">cell</C:text-match>",
-        "</C:param-filter>",
-        "</C:prop-filter>",
-        "<C:prop-filter name=\"FN\" test=\"anyof\">",
-        "<C:text-match match-type=\"starts-with\">jo</C:text-match>",
-        "<C:text-match match-type=\"ends-with\">doe</C:text-match>",
-        "</C:prop-filter>",
-        "</C:filter>",
-        "<C:limit><C:nresults>10</C:nresults></C:limit>",
-        "</C:addressbook-query>",
-    );
-    assert!(xml.ends_with(expected), "{xml}");
-}
-
-#[test]
-fn addressbook_multiget_body_lists_escaped_hrefs() {
-    let hrefs = vec![
-        "/dav/books/contacts/alice.vcf".to_string(),
-        "/dav/books/contacts/a&b.vcf".to_string(),
-    ];
-    let body = addressbook_multiget_body(&hrefs, &[GETETAG]);
-    let xml = core::str::from_utf8(&body).unwrap();
-    assert!(xml.contains("<C:addressbook-multiget"));
-    assert!(xml.contains("<D:href>/dav/books/contacts/alice.vcf</D:href>"));
-    assert!(xml.contains("<D:href>/dav/books/contacts/a&amp;b.vcf</D:href>"));
-}
-
-#[test]
-fn card_join_path_keeps_the_resource_name_verbatim() {
-    assert_eq!(
-        join_path("/dav/books/contacts/", "/alice.vcf"),
-        "/dav/books/contacts/alice.vcf"
-    );
-    assert_eq!(
-        join_path("/dav/books/contacts", "bob"),
-        "/dav/books/contacts/bob"
-    );
-}
-
-#[test]
-fn card_join_path_percent_encodes_what_a_segment_cannot_hold() {
-    for (id, path) in [
-        ("My Card.vcf", "/dav/books/My%20Card.vcf"),
-        ("My%20Card.vcf", "/dav/books/My%20Card.vcf"),
-        ("/a b.vcf", "/dav/books/a%20b.vcf"),
-        ("sub/x#y.vcf", "/dav/books/sub/x%23y.vcf"),
-        ("a%40b+c;d.vcf", "/dav/books/a%40b+c;d.vcf"),
-    ] {
-        assert_eq!(join_path("/dav/books/", id), path, "{id:?}");
-    }
 }
 
 // --- addressbook coroutines ---
@@ -712,7 +540,7 @@ fn a_listed_card_id_is_decoded_when_its_encoding_gives_it_back() {
 }
 
 /// A CardDAV multistatus holding `responses`.
-fn carddav_multistatus(responses: &str) -> Vec<u8> {
+fn carddav_multistatus(responses: &str) -> HttpResponse {
     multistatus_response(&format!(
         r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">{responses}</d:multistatus>"#
     ))

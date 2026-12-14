@@ -19,6 +19,8 @@
 
 mod common;
 
+use crate::common::{basic_auth, live};
+
 const CALDAV_BASE_URL: &str = "http://localhost:8080/dav/cal/";
 const CARDDAV_BASE_URL: &str = "http://localhost:8080/dav/card/";
 
@@ -26,12 +28,19 @@ const CARDDAV_BASE_URL: &str = "http://localhost:8080/dav/card/";
 #[test]
 #[ignore = "requires a running Stalwart instance on localhost:8080 and --ignored"]
 fn caldav() {
-    common::live::caldav(
+    live::caldav(
         CALDAV_BASE_URL,
-        Some(common::basic_auth(
-            "test@pimalaya.org",
-            "P!malaya-test-2026",
-        )),
+        Some(basic_auth("test@pimalaya.org", "P!malaya-test-2026")),
+    );
+}
+
+/// An item moved between two calendars of the same account.
+#[test]
+#[ignore = "requires a running Stalwart instance on localhost:8080 and --ignored"]
+fn caldav_move() {
+    live::caldav_move(
+        CALDAV_BASE_URL,
+        Some(basic_auth("test@pimalaya.org", "P!malaya-test-2026")),
     );
 }
 
@@ -39,11 +48,8 @@ fn caldav() {
 #[test]
 #[ignore = "requires a running Stalwart instance on localhost:8080 and --ignored"]
 fn carddav() {
-    common::live::carddav(
+    live::carddav(
         CARDDAV_BASE_URL,
-        Some(common::basic_auth(
-            "test@pimalaya.org",
-            "P!malaya-test-2026",
-        )),
+        Some(basic_auth("test@pimalaya.org", "P!malaya-test-2026")),
     );
 }

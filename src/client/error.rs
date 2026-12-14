@@ -219,3 +219,180 @@ fn join_failures(failures: &[WebdavPropFailure]) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use alloc::{boxed::Box, format, string::ToString, vec, vec::Vec};
+
+    use std::{error::Error, io};
+
+    use io_http::{coroutine::HttpSendError, rfc9112::send::Http11SendError};
+    use io_net::NetError;
+    use url::Url;
+
+    use crate::{
+        client::error::WebdavClientError,
+        rfc4918::{
+            WebdavMultistatusParseError, follow_redirects::WebdavFollowRedirectsError,
+            send::WebdavSendError,
+        },
+        rfc6578::sync_collection::WebdavSyncCollectionError,
+    };
+
+    fn reset() -> NetError {
+        NetError::failed(io::Error::other("connection reset"))
+    }
+
+    /// A request refused before it was sent, as a URL with no host is, reads
+    /// as no network failure.
+    #[test]
+    fn a_refused_request_reads_as_no_network_failure() {
+        let refused = [
+            HttpSendError::UrlUnsupportedScheme("data".into()),
+            HttpSendError::UrlMissingHost,
+        ];
+
+        for refused in refused {
+            let err = WebdavFollowRedirectsError::Send(refused);
+            let err = WebdavClientError::WebdavFollowRedirects(err);
+            assert!(err.http_send_error().is_none(), "{err:?}");
+        }
+    }
+
+    /// A relocated discovery prints the URL it ended at as io-http's
+    /// `HttpUrlLog` does, in its message and in its `Debug`.
+    #[test]
+    fn a_relocated_discovery_prints_its_url_redacted() {
+        let url = Url::parse("https://alice:hunter2@other.example.org/dav/?token=s3cr3t").unwrap();
+        let err = WebdavClientError::DiscoveryRelocated(url);
+
+        let shown = format!("{err} {err:?}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert!(shown.contains("other.example.org"), "{shown}");
+        assert!(shown.contains("DiscoveryRelocated"), "{shown}");
+    }
+
+    /// A network failure reads as one through the command error, whatever
+    /// the path it took; a failure of WebDAV's own reads as none.
+    #[test]
+    fn io_failures_surface_as_io_errors() {
+        let discovery = WebdavFollowRedirectsError::Send(HttpSendError::Net(reset()));
+        let err = WebdavClientError::from(discovery);
+        assert!(
+            matches!(err.http_send_error(), Some(HttpSendError::Net(_))),
+            "{err:?}"
+        );
+
+        let send = WebdavSendError::Send(HttpSendError::Net(reset()));
+        let err = WebdavClientError::from(send);
+        assert!(err.http_send_error().is_some(), "{err:?}");
+
+        let eof = HttpSendError::Send(Http11SendError::Eof);
+        let sync = WebdavSyncCollectionError::Send(WebdavSendError::Send(eof));
+        let err = WebdavClientError::from(sync);
+        assert!(err.http_send_error().is_some(), "{err:?}");
+
+        let connect = WebdavSendError::Send(HttpSendError::Connect(NetError::Eof));
+        let err = WebdavClientError::from(connect);
+        assert!(err.http_send_error().is_some(), "{err:?}");
+
+        let status = WebdavSendError::HttpStatus {
+            status: 403,
+            body: "".into(),
+        };
+        let err = WebdavClientError::from(status);
+        assert!(err.http_send_error().is_none(), "{err:?}");
+        assert!(
+            WebdavClientError::MissingPrincipal
+                .http_send_error()
+                .is_none()
+        );
+    }
+
+    /// No error message repeats the message of an error it wraps: each level
+    /// of the chain walked through `source()` says its own part once.
+    #[test]
+    fn no_error_message_repeats_its_source() {
+        let lost = || HttpSendError::Connect(NetError::Eof);
+        let parse = || WebdavMultistatusParseError::Incomplete(1);
+
+        let errors: Vec<Box<dyn Error>> = vec![
+            Box::new(WebdavClientError::from(WebdavSendError::Send(lost()))),
+            Box::new(WebdavSendError::Multistatus(parse())),
+            Box::new(WebdavClientError::from(WebdavFollowRedirectsError::Send(
+                lost(),
+            ))),
+            Box::new(WebdavClientError::from(WebdavFollowRedirectsError::from(
+                parse(),
+            ))),
+            Box::new(WebdavClientError::from(WebdavSyncCollectionError::Send(
+                WebdavSendError::Send(lost()),
+            ))),
+        ];
+
+        for err in errors {
+            let top = err.to_string();
+            let mut cur = err.source();
+
+            while let Some(source) = cur {
+                assert!(
+                    !top.contains(&source.to_string()),
+                    "{top:?} repeats {source}"
+                );
+                cur = source.source();
+            }
+        }
+    }
+
+    /// A REPORT the server does not implement is recognised whichever path
+    /// brought it: a query's send, or an enumeration nesting it one level
+    /// deeper. A refused PROPFIND is no missing report.
+    #[test]
+    fn an_unimplemented_report_is_recognised_through_either_path() {
+        let body = r#"<d:error xmlns:d="DAV:"><d:supported-report/></d:error>"#;
+
+        let queried = WebdavSendError::UnsupportedReport {
+            status: 403,
+            body: body.into(),
+        };
+        assert!(WebdavClientError::from(queried).is_unsupported_report());
+
+        let enumerated = WebdavSyncCollectionError::UnsupportedReport;
+        assert!(WebdavClientError::from(enumerated).is_unsupported_report());
+
+        let denied = WebdavSendError::HttpStatus {
+            status: 403,
+            body: body.into(),
+        };
+        assert!(
+            !WebdavClientError::from(denied).is_unsupported_report(),
+            "a PROPFIND refusal is not a missing report",
+        );
+    }
+
+    /// A write refused on the no-uid-conflict precondition is recognised; a
+    /// bare conflict is any of the others a write meets.
+    #[test]
+    fn a_refused_duplicate_uid_is_recognised_on_create_and_update() {
+        let duplicate = WebdavSendError::DuplicateUid {
+            status: 409,
+            body: "".into(),
+        };
+        assert!(WebdavClientError::from(duplicate).is_duplicate_uid());
+
+        let conflict = WebdavSendError::HttpStatus {
+            status: 409,
+            body: "".into(),
+        };
+        assert!(
+            !WebdavClientError::from(conflict).is_duplicate_uid(),
+            "a bare conflict is not a duplicate UID",
+        );
+
+        let lost = WebdavSendError::Send(HttpSendError::Net(reset()));
+        assert!(!WebdavClientError::from(lost).is_duplicate_uid());
+    }
+}

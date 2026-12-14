@@ -40,17 +40,20 @@
 //!     rfc4918::GETETAG,
 //!     rfc6578::sync_collection::webdav_sync_collection,
 //! };
-//! # io_free::app! {
+//! # use std::sync::Arc;
+//! # use io_free::app;
+//! # use io_net_std::view::NetView;
+//! # app! {
 //! #     net: io_net_std;
 //! #     env: io_env_std;
 //! # }
-//! # struct Config(std::sync::Arc<io_net_std::view::NetView>);
-//! # impl AsRef<std::sync::Arc<io_net_std::view::NetView>> for Config {
-//! #     fn as_ref(&self) -> &std::sync::Arc<io_net_std::view::NetView> {
+//! # struct Config(Arc<NetView>);
+//! # impl AsRef<Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &Arc<NetView> {
 //! #         &self.0
 //! #     }
 //! # }
-//! # let config = Config(std::sync::Arc::new(Default::default()));
+//! # let config = Config(Arc::new(Default::default()));
 //! # let mut app = App::new(&config);
 //!
 //! let base_url = "https://dav.example.org/".parse().unwrap();

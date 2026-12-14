@@ -1,31 +1,32 @@
 //! # Test helpers
 //!
-//! Shared helpers for the integration tests.
+//! Shared helpers for the tests in tests/.
 //!
-//! The scripted hosts of [`script`] run the I/O-free coroutines of the
-//! offline suites (rfc4918, rfc4791, rfc5397, rfc6352, rfc6578, client)
-//! against canned HTTP responses, through io-http's layer on a test
-//! catalogue over the [`net`] module when a test scripts the bytes a server
-//! sends ([`script::exchange`], [`script::Wire`]). The live provider
-//! helpers live in [`live`], on a catalogue over io-net-std and io-env-std.
+//! The hand driver of [`script`] runs the I/O-free coroutines of the public
+//! API by hand (rfc4918, rfc4791, rfc5397, rfc6352, rfc6578, server, logs),
+//! each HTTP request answered in process with a canned response. The
+//! integration flows live in [`live`], on a catalogue over io-net-std and
+//! io-env-std.
 //!
-//! Each integration test compiles this module on its own and only exercises a
+//! Each test binary compiles this module on its own and only exercises a
 //! subset of these helpers, so the rest end up flagged as dead code; suppress
 //! the noise at the module level.
 
 #![allow(dead_code)]
 
-pub mod net;
 pub mod script;
 
 use std::collections::BTreeSet;
 
 use io_free::io::Io;
-use io_http::{coroutine::Http, rfc6750::bearer::HttpAuthBearer, rfc7617::basic::HttpAuthBasic};
+use io_http::{
+    coroutine::Http, rfc6750::bearer::HttpAuthBearer, rfc7617::basic::HttpAuthBasic,
+    rfc9110::response::HttpResponse,
+};
 use secrecy::SecretString;
 
 #[allow(unused_imports)]
-pub use self::{net::*, script::*};
+pub use self::script::*;
 
 /// The vocabulary token the tests run the coroutines with.
 pub const IO: Io<Http> = Io::new();
@@ -37,33 +38,16 @@ pub const SERVED_SEGMENTS: [&str; 4] = ["My%20Cal", "My Cal", "Réunion", "a%2Fb
 /// The ids of [`SERVED_SEGMENTS`], both spaces giving the same one.
 pub const SERVED_IDS: [&str; 4] = ["My Cal", "My Cal", "Réunion", "a%2Fb"];
 
-/// A blocking catalogue over the wire net module.
-pub mod blocking {
-    io_free::app! {
-        net: crate::common::net;
-    }
-}
-
-/// An asynchronous catalogue over the wire net module.
-pub mod futures {
-    io_free::app_async! {
-        net: crate::common::net;
-    }
-}
-
-/// Serializes an HTTP/1.1 response: the given status line, the extra headers, a
-/// correct `Content-Length` and the body.
-pub fn http_response(status: &str, extra: &[(&str, &str)], body: &str) -> Vec<u8> {
-    let mut out = format!("HTTP/1.1 {status}\r\n");
-    for (name, value) in extra {
-        out.push_str(&format!("{name}: {value}\r\n"));
-    }
-    out.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
-    out.into_bytes()
+/// A response of `status` (its code first, as in `"207 Multi-Status"`)
+/// carrying the extra headers and the body.
+pub fn http_response(status: &str, extra: &[(&str, &str)], body: &str) -> HttpResponse {
+    let code = status.split(' ').next().unwrap_or_default();
+    let code = code.parse().expect("a status code");
+    response(code, extra, body.as_bytes())
 }
 
 /// Shortcut for a 207 Multi-Status [`http_response`] carrying `xml`.
-pub fn multistatus_response(xml: &str) -> Vec<u8> {
+pub fn multistatus_response(xml: &str) -> HttpResponse {
     http_response("207 Multi-Status", &[], xml)
 }
 

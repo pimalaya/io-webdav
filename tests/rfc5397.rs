@@ -1,7 +1,7 @@
 //! # Current user principal
 //!
-//! Offline coverage of the current-user-principal discovery (RFC 5397), resumed
-//! against scripted HTTP response bytes.
+//! The current-user-principal discovery (RFC 5397), driven by hand, every
+//! HTTP request answered in process with a canned response.
 
 #![cfg(feature = "client")]
 

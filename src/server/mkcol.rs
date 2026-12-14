@@ -33,3 +33,54 @@ pub fn parse_mkcalendar(body: &[u8]) -> Result<Vec<WebdavPropElement>, WebdavBod
     tree.expect_root(CALDAV.uri, "mkcalendar")?;
     Ok(tree.set_props(&tree.root))
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::server::mkcol::*;
+
+    #[test]
+    fn mkcol_and_mkcalendar_read_the_rfc_examples() {
+        let mkcol = br#"<?xml version="1.0" encoding="utf-8" ?>
+   <D:mkcol xmlns:D="DAV:"
+                 xmlns:E="http://example.com/ns/">
+     <D:set>
+       <D:prop>
+         <D:resourcetype>
+           <D:collection/>
+           <E:special-resource/>
+         </D:resourcetype>
+         <D:displayname>Special Resource</D:displayname>
+       </D:prop>
+     </D:set>
+   </D:mkcol>"#;
+        let props = parse_mkcol(mkcol).unwrap();
+        assert_eq!(props[0].children[1].name.local, "special-resource");
+        assert_eq!(props[1].text, "Special Resource");
+        assert!(parse_mkcol(b"").unwrap().is_empty());
+
+        let mkcalendar = br#"<?xml version="1.0" encoding="utf-8" ?>
+   <C:mkcalendar xmlns:D="DAV:"
+                 xmlns:C="urn:ietf:params:xml:ns:caldav">
+     <D:set>
+       <D:prop>
+         <D:displayname>Lisa's Events</D:displayname>
+         <C:calendar-description xml:lang="en"
+   >Calendar restricted to events.</C:calendar-description>
+         <C:supported-calendar-component-set>
+           <C:comp name="VEVENT"/>
+         </C:supported-calendar-component-set>
+         <C:calendar-timezone><![CDATA[BEGIN:VCALENDAR
+PRODID:-//Example Corp.//CalDAV Client//EN
+END:VCALENDAR
+]]></C:calendar-timezone>
+       </D:prop>
+     </D:set>
+   </C:mkcalendar>"#;
+        let props = parse_mkcalendar(mkcalendar).unwrap();
+        assert_eq!(props.len(), 4);
+        assert_eq!(props[0].text, "Lisa's Events");
+        assert_eq!(props[1].text, "Calendar restricted to events.");
+        assert_eq!(props[2].children[0].name_attr.as_deref(), Some("VEVENT"));
+        assert!(props[3].text.starts_with("BEGIN:VCALENDAR\nPRODID"));
+    }
+}

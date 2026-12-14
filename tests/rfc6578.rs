@@ -1,8 +1,8 @@
 //! # Collection enumerations
 //!
-//! Offline coverage of the collection enumerations (RFC 6578): the
-//! `sync-collection` REPORT and its `PROPFIND` fallback, resumed against
-//! scripted HTTP response bytes.
+//! The collection enumerations (RFC 6578), the `sync-collection` REPORT
+//! and its `PROPFIND` fallback, each driven by hand, every HTTP request
+//! answered in process with a canned response.
 
 #![cfg(feature = "client")]
 

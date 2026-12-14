@@ -28,11 +28,6 @@ path = "examples/list_calendars.rs"
 required-features = ["client"]
 
 [[test]]
-name = "client"
-path = "tests/client.rs"
-required-features = ["client"]
-
-[[test]]
 name = "fastmail"
 path = "tests/fastmail.rs"
 required-features = ["client"]

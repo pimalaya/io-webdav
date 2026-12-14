@@ -1,8 +1,7 @@
 //! # CalDAV
 //!
-//! Offline coverage of the CalDAV layer (RFC 4791): the calendar and item
-//! vocabularies, the request-body helpers and every coroutine, resumed against
-//! scripted HTTP response bytes.
+//! The coroutines of the CalDAV layer (RFC 4791), each driven by hand, every
+//! HTTP request answered in process with a canned response.
 
 #![cfg(feature = "client")]
 
@@ -10,14 +9,13 @@ mod common;
 
 use std::{collections::BTreeSet, sync::OnceLock};
 
-use io_http::coroutine::HttpRedirectDecision;
+use io_http::{coroutine::HttpRedirectDecision, rfc9110::response::HttpResponse};
 use io_webdav::{
     rfc4791::{
         calendar::{
-            CaldavCalendar, CaldavCalendarPatch, calendar_multiget_body, calendar_query_body,
-            create::caldav_calendar_create, delete::caldav_calendar_delete,
-            home_set::caldav_calendar_home_set, list::caldav_calendar_list, mkcalendar_body,
-            property_set, update::caldav_calendar_update,
+            CaldavCalendar, CaldavCalendarPatch, create::caldav_calendar_create,
+            delete::caldav_calendar_delete, home_set::caldav_calendar_home_set,
+            list::caldav_calendar_list, update::caldav_calendar_update,
         },
         item::{
             create::caldav_item_create, delete::caldav_item_delete, enumerate::caldav_item_enum,
@@ -25,10 +23,7 @@ use io_webdav::{
             multiget::caldav_item_multiget, read::caldav_item_read, update::caldav_item_update,
         },
     },
-    rfc4918::{
-        DISPLAYNAME, GETETAG, WebdavPropFailure, WebdavPropValue, send::WebdavSendError,
-        typed::WebdavUnreadableEntry,
-    },
+    rfc4918::{WebdavPropFailure, send::WebdavSendError, typed::WebdavUnreadableEntry},
 };
 use url::Url;
 
@@ -109,99 +104,6 @@ const WHOLE_ITEMS_XML: &str =
 fn base() -> &'static Url {
     static BASE: OnceLock<Url> = OnceLock::new();
     BASE.get_or_init(|| Url::parse("https://dav.example.org/").unwrap())
-}
-
-// --- vocabulary and body helpers ---
-
-#[test]
-fn property_set_keeps_only_the_present_fields() {
-    let calendar = CaldavCalendar {
-        id: "personal".into(),
-        display_name: Some("Personal".into()),
-        color: Some("#ff0000".into()),
-        description: Some("Main calendar".into()),
-        ..Default::default()
-    };
-    let set = property_set(&calendar);
-    assert_eq!(set.len(), 3);
-    assert_eq!(set[0], (DISPLAYNAME, WebdavPropValue::Text("Personal")));
-
-    assert!(property_set(&CaldavCalendar::default()).is_empty());
-}
-
-#[test]
-fn property_set_carries_the_time_zone_and_the_component_set() {
-    // NOTE: both are read back by a listing, so both have to be writable, or a
-    // calendar cannot be round-tripped through create.
-    let calendar = CaldavCalendar {
-        id: "personal".into(),
-        components: ["VEVENT".to_string(), "VTODO".to_string()].into(),
-        tz: Some("BEGIN:VTIMEZONE\r\nEND:VTIMEZONE".into()),
-        ..Default::default()
-    };
-    let body = mkcalendar_body(&property_set(&calendar));
-    let xml = core::str::from_utf8(&body).unwrap();
-    assert!(xml.contains("<C:calendar-timezone>BEGIN:VTIMEZONE"));
-    // NOTE: the component set is markup, not text: escaping it would leave the
-    // server with a property whose value is a literal string.
-    assert!(xml.contains(
-        "<C:supported-calendar-component-set><C:comp name=\"VEVENT\"/><C:comp name=\"VTODO\"/></C:supported-calendar-component-set>"
-    ));
-}
-
-#[test]
-fn mkcalendar_body_roots_at_the_caldav_element() {
-    let body = mkcalendar_body(&[(DISPLAYNAME, WebdavPropValue::Text("Work"))]);
-    let xml = core::str::from_utf8(&body).unwrap();
-    assert!(xml.contains("<C:mkcalendar"));
-    assert!(xml.contains("<D:displayname>Work</D:displayname>"));
-}
-
-#[test]
-fn calendar_query_body_nests_the_component_filter() {
-    let body = calendar_query_body(&[GETETAG], "<C:comp-filter name=\"VEVENT\" />");
-    let xml = core::str::from_utf8(&body).unwrap();
-    assert!(xml.contains(
-        "<C:filter><C:comp-filter name=\"VCALENDAR\"><C:comp-filter name=\"VEVENT\" /></C:comp-filter></C:filter>"
-    ));
-}
-
-#[test]
-fn calendar_multiget_body_lists_escaped_hrefs() {
-    let hrefs = vec![
-        "/dav/calendars/personal/event-1.ics".to_string(),
-        "/dav/calendars/personal/a&b.ics".to_string(),
-    ];
-    let body = calendar_multiget_body(&hrefs, &[GETETAG]);
-    let xml = core::str::from_utf8(&body).unwrap();
-    assert!(xml.contains("<C:calendar-multiget"));
-    assert!(xml.contains("<D:href>/dav/calendars/personal/event-1.ics</D:href>"));
-    assert!(xml.contains("<D:href>/dav/calendars/personal/a&amp;b.ics</D:href>"));
-}
-
-#[test]
-fn item_join_path_keeps_the_resource_name_verbatim() {
-    assert_eq!(
-        join_path("/dav/calendars/personal/", "/event-1.ics"),
-        "/dav/calendars/personal/event-1.ics"
-    );
-    assert_eq!(
-        join_path("/dav/calendars/personal", "event-1"),
-        "/dav/calendars/personal/event-1"
-    );
-}
-
-#[test]
-fn item_join_path_percent_encodes_what_a_segment_cannot_hold() {
-    for (id, path) in [
-        ("My Event.ics", "/dav/cal/My%20Event.ics"),
-        ("My%20Event.ics", "/dav/cal/My%20Event.ics"),
-        ("/a b.ics", "/dav/cal/a%20b.ics"),
-        ("sub/x?y.ics", "/dav/cal/sub/x%3Fy.ics"),
-        ("a%40b+c;d.ics", "/dav/cal/a%40b+c;d.ics"),
-    ] {
-        assert_eq!(join_path("/dav/cal/", id), path, "{id:?}");
-    }
 }
 
 // --- calendar coroutines ---
@@ -416,7 +318,7 @@ fn a_listed_calendar_or_item_id_is_decoded_when_its_encoding_gives_it_back() {
 }
 
 /// A CalDAV multistatus holding `responses`.
-fn caldav_multistatus(responses: &str) -> Vec<u8> {
+fn caldav_multistatus(responses: &str) -> HttpResponse {
     multistatus_response(&format!(
         r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">{responses}</d:multistatus>"#
     ))

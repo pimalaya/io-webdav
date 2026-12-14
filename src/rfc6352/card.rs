@@ -145,3 +145,33 @@ pub(crate) fn card_from_response(
         data: data.into_bytes(),
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::rfc6352::card::*;
+
+    #[test]
+    fn card_join_path_keeps_the_resource_name_verbatim() {
+        assert_eq!(
+            join_path("/dav/books/contacts/", "/alice.vcf"),
+            "/dav/books/contacts/alice.vcf"
+        );
+        assert_eq!(
+            join_path("/dav/books/contacts", "bob"),
+            "/dav/books/contacts/bob"
+        );
+    }
+
+    #[test]
+    fn card_join_path_percent_encodes_what_a_segment_cannot_hold() {
+        for (id, path) in [
+            ("My Card.vcf", "/dav/books/My%20Card.vcf"),
+            ("My%20Card.vcf", "/dav/books/My%20Card.vcf"),
+            ("/a b.vcf", "/dav/books/a%20b.vcf"),
+            ("sub/x#y.vcf", "/dav/books/sub/x%23y.vcf"),
+            ("a%40b+c;d.vcf", "/dav/books/a%40b+c;d.vcf"),
+        ] {
+            assert_eq!(join_path("/dav/books/", id), path, "{id:?}");
+        }
+    }
+}

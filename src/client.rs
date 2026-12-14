@@ -14,10 +14,11 @@
 //! # fn main() {
 //! use std::sync::Arc;
 //!
+//! use io_free::app;
 //! use io_net_std::view::NetView;
 //! use io_webdav::client::{WebdavRun, WebdavSession};
 //!
-//! io_free::app! {
+//! app! {
 //!     net: io_net_std;
 //!     env: io_env_std;
 //! }
@@ -80,6 +81,7 @@ use io_free::{
     buffer::ReadBufferNone,
     io::Io,
     pump::{Pump, PumpState},
+    run_traits,
 };
 use io_http::{
     coroutine::{Http, HttpOutput, HttpRedirectDecideParams, HttpRedirectDecision, HttpYield},
@@ -223,17 +225,20 @@ impl WebdavSession {
     /// # fn main() {
     /// # use io_free::run::Run;
     /// # use io_webdav::{client::WebdavSession, rfc4791::item::read::*};
-    /// # io_free::app! {
+    /// # use std::sync::Arc;
+    /// # use io_free::app;
+    /// # use io_net_std::view::NetView;
+    /// # app! {
     /// #     net: io_net_std;
     /// #     env: io_env_std;
     /// # }
-    /// # struct Config(std::sync::Arc<io_net_std::view::NetView>);
-    /// # impl AsRef<std::sync::Arc<io_net_std::view::NetView>> for Config {
-    /// #     fn as_ref(&self) -> &std::sync::Arc<io_net_std::view::NetView> {
+    /// # struct Config(Arc<NetView>);
+    /// # impl AsRef<Arc<NetView>> for Config {
+    /// #     fn as_ref(&self) -> &Arc<NetView> {
     /// #         &self.0
     /// #     }
     /// # }
-    /// # let config = Config(std::sync::Arc::new(Default::default()));
+    /// # let config = Config(Arc::new(Default::default()));
     /// # let mut app = App::new(&config);
     /// # let base_url = "https://dav.example.org/".parse().unwrap();
     /// # let mut session = WebdavSession::new(base_url, None);
@@ -316,6 +321,24 @@ impl WebdavSession {
         let home = self.addressbook_home()?;
         check_collection_id(addressbook_id)?;
         Ok(collection_path(&home, addressbook_id))
+    }
+
+    /// Caches the reports each of `calendars` advertises in
+    /// [`Self::calendar_reports`].
+    fn cache_calendar_reports(&mut self, calendars: &BTreeSet<CaldavCalendar>) {
+        let reports = calendars
+            .iter()
+            .map(|calendar| (calendar.id.clone(), calendar.supported_reports.clone()));
+        self.calendar_reports.extend(reports);
+    }
+
+    /// Caches the reports each of `addressbooks` advertises in
+    /// [`Self::addressbook_reports`].
+    fn cache_addressbook_reports(&mut self, addressbooks: &BTreeSet<CarddavAddressbook>) {
+        let reports = addressbooks
+            .iter()
+            .map(|book| (book.id.clone(), book.supported_reports.clone()));
+        self.addressbook_reports.extend(reports);
     }
 
     /// The URL a discovery found, unless the discovery ended on another
@@ -421,7 +444,7 @@ impl fmt::Debug for WebdavSession {
     }
 }
 
-io_free::run_traits! {
+run_traits! {
     /// The CalDAV and CardDAV commands, run blocking on a catalogue.
     ///
     /// Each command runs its coroutines through [`WebdavSession::run`]: the
@@ -515,10 +538,7 @@ io_free::run_traits! {
                 })
                 .await?;
 
-            let reports = calendars
-                .iter()
-                .map(|calendar| (calendar.id.clone(), calendar.supported_reports.clone()));
-            session.calendar_reports.extend(reports);
+            session.cache_calendar_reports(&calendars);
 
             Ok(calendars)
         }
@@ -804,10 +824,7 @@ io_free::run_traits! {
                 })
                 .await?;
 
-            let reports = addressbooks
-                .iter()
-                .map(|book| (book.id.clone(), book.supported_reports.clone()));
-            session.addressbook_reports.extend(reports);
+            session.cache_addressbook_reports(&addressbooks);
 
             Ok(addressbooks)
         }
@@ -1104,4 +1121,730 @@ fn check_properties_accepted(out: WebdavProppatchOk) -> Result<(), WebdavClientE
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use core::{future::Future, pin::pin};
+
+    use alloc::{
+        collections::BTreeSet,
+        format,
+        string::{String, ToString},
+        vec,
+        vec::Vec,
+    };
+
+    use io_free::{
+        buffer::{Handle, HostBuffers, ReadBuffers},
+        io::Io,
+        pump::{Pump, PumpState},
+    };
+    use io_http::{
+        coroutine::{HttpRedirectDecideParams, HttpRedirectDecision},
+        rfc7617::basic::HttpAuthBasic,
+        rfc9110::{response::HttpResponse, status::HttpStatusCode},
+    };
+    use io_net::{
+        Net, NetAnswer, NetOutput, NetYield,
+        connect::{NetConnectTo, NetEndpoint, NetProfile},
+    };
+    use secrecy::{ExposeSecret, SecretString};
+    use url::Url;
+
+    use crate::{
+        client::{
+            WebdavRunAsync, WebdavSession, check_properties_accepted, check_resource_ids,
+            error::WebdavClientError,
+        },
+        rfc4791::calendar::{CaldavCalendar, list::caldav_calendar_list},
+        rfc4918::{
+            WebdavIdError, follow_redirects::WebdavFollowRedirectsOk, parse_multistatus,
+            proppatch::WebdavProppatchOk,
+        },
+        rfc6352::{addressbook::CarddavAddressbook, card::list::CarddavCardListOptions},
+    };
+
+    const IO: Io<Net> = Io::new();
+
+    /// The handle every connection of [`drive`] gets.
+    const HANDLE: Handle = Handle(0);
+
+    const PRINCIPAL_XML: &str = r#"<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:current-user-principal><d:href>/principals/alice/</d:href></d:current-user-principal>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#;
+
+    const CALENDAR_HOME_XML: &str = r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:response>
+    <d:href>/principals/alice/</d:href>
+    <d:propstat>
+      <d:prop><c:calendar-home-set><d:href>/dav/calendars/</d:href></c:calendar-home-set></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#;
+
+    const ADDRESSBOOK_HOME_XML: &str = r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">
+  <d:response>
+    <d:href>/principals/alice/</d:href>
+    <d:propstat>
+      <d:prop><c:addressbook-home-set><d:href>/dav/books/</d:href></c:addressbook-home-set></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#;
+
+    const CALENDARS_XML: &str = r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:response>
+    <d:href>/dav/calendars/personal/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+        <d:displayname>Personal</d:displayname>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#;
+
+    const EMPTY_XML: &str = r#"<d:multistatus xmlns:d="DAV:"/>"#;
+
+    /// Collection ids addressing the server root, the home set or a parent.
+    const CLIMBING_COLLECTION_IDS: &[&str] = &[
+        "", "/", "//", ".", "..", "./x", "a/../..", "a//b", "//x", "%2e%2E", "a\\..", "a%2F..",
+    ];
+
+    /// Item and card ids addressing the collection itself or a parent.
+    const CLIMBING_RESOURCE_IDS: &[&str] = &[
+        "",
+        "/",
+        ".",
+        "..",
+        "../x.ics",
+        "a/../../x.ics",
+        "x.ics/",
+        "%2E%2E",
+        "x\\..\\..",
+    ];
+
+    /// What a hand-driven run of a session coroutine gave.
+    struct Driven<T> {
+        /// The output of the coroutine.
+        output: T,
+        /// How many network requests it asked.
+        asked: usize,
+        /// The bytes written, every request in order, lowercased.
+        written: String,
+        /// Every connection asked.
+        connected: Vec<NetConnectTo>,
+    }
+
+    /// Resumes `coroutine` over io-net's vocabulary in the test's thread:
+    /// each connect opens [`HANDLE`], each write is kept, each read hands
+    /// the next of `reads` whole, then the end of the stream.
+    fn drive<F: Future>(coroutine: F, reads: &[Vec<u8>]) -> Driven<F::Output> {
+        let coroutine = pin!(coroutine);
+        let mut buffers = ReadBuffers::new(64, 64 * 1024 * 1024);
+        let mut pump = Pump::<Net, _, _>::new(coroutine, &mut buffers);
+        let mut reads = reads.iter();
+        let mut asked = 0;
+        let mut written = Vec::new();
+        let mut connected = Vec::new();
+
+        let output = loop {
+            let (request, mut answer) = match pump.resume() {
+                PumpState::Yielded { request, answer } => (request, answer),
+                PumpState::Complete(output) => break output,
+            };
+
+            asked += 1;
+
+            match request {
+                NetYield::Connect(to) => {
+                    connected.push(to);
+                    answer.reply(NetOutput::Connect(Ok(HANDLE)));
+                }
+                NetYield::TlsUpgrade(_) => answer.reply(NetOutput::TlsUpgrade(Ok(()))),
+                NetYield::Write(params) => {
+                    written.extend_from_slice(&params.bytes);
+                    answer.reply(NetOutput::Write(Ok(())));
+                }
+                NetYield::Close(_) => answer.reply(NetOutput::Close(Ok(()))),
+                NetYield::Read(params) => {
+                    let handle = params.handle;
+                    let mut rest = reads.next().map(Vec::as_slice).unwrap_or_default();
+
+                    loop {
+                        let spare = answer.spare(handle).expect("read buffer full");
+                        let n = spare.len().min(rest.len());
+                        spare[..n].copy_from_slice(&rest[..n]);
+                        rest = &rest[n..];
+
+                        if rest.is_empty() {
+                            answer.filled(handle, n);
+                            break;
+                        }
+
+                        answer.buffers().filled(handle, n);
+                    }
+                }
+                _ => panic!("unexpected network request"),
+            }
+        };
+
+        let written = String::from_utf8_lossy(&written).to_lowercase();
+
+        Driven {
+            output,
+            asked,
+            written,
+            connected,
+        }
+    }
+
+    /// The HTTP/1.1 bytes of a response of `status`, carrying the extra
+    /// headers and the body.
+    fn http_response(status: &str, extra: &[(&str, &str)], body: &str) -> Vec<u8> {
+        let mut out = format!("HTTP/1.1 {status}\r\n");
+        for (name, value) in extra {
+            out.push_str(&format!("{name}: {value}\r\n"));
+        }
+        out.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+        out.into_bytes()
+    }
+
+    /// A 207 Multi-Status [`http_response`] carrying `xml`.
+    fn multistatus(xml: &str) -> Vec<u8> {
+        http_response("207 Multi-Status", &[], xml)
+    }
+
+    /// A redirect response to `location`, of `status`.
+    fn redirect(status: &str, location: &str) -> Vec<u8> {
+        http_response(status, &[("Location", location)], "")
+    }
+
+    /// The request lines written, in order.
+    fn request_lines(written: &str) -> Vec<String> {
+        let mut rest = written;
+        let mut lines = Vec::new();
+
+        while let Some(end) = rest.find("\r\n\r\n") {
+            let head = &rest[..end];
+            lines.push(head.lines().next().unwrap_or_default().to_string());
+
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .map_or(0, |n| n.trim().parse().unwrap());
+
+            rest = &rest[end + 4 + length..];
+        }
+
+        lines
+    }
+
+    fn base() -> Url {
+        Url::parse("https://dav.example.org/").unwrap()
+    }
+
+    fn basic_auth(username: &str, password: &str) -> SecretString {
+        let password = SecretString::from(password);
+        let basic = HttpAuthBasic::new(username, password).expect("no colon in username");
+        SecretString::from(basic.to_authorization())
+    }
+
+    /// A session addressing [`base`] with nothing discovered, its layer
+    /// probing no idle connection: a closed one is found by the request
+    /// sent on it.
+    fn session() -> WebdavSession {
+        let mut session = WebdavSession::new(base(), None);
+        session.layer.probe = false;
+        session
+    }
+
+    /// A session with its principal and both home sets cached.
+    fn discovered() -> WebdavSession {
+        let mut session = session();
+        let principal = Url::parse("https://dav.example.org/principals/alice/").unwrap();
+        let calendars = Url::parse("https://dav.example.org/dav/calendars/").unwrap();
+        let books = Url::parse("https://dav.example.org/dav/books/").unwrap();
+        session.principal_url = Some(principal);
+        session.calendar_home_set = Some(calendars);
+        session.addressbook_home_set = Some(books);
+        session
+    }
+
+    /// Asserts `err` is the refusal of `id`.
+    fn assert_refused(err: WebdavClientError, id: &str) {
+        let WebdavClientError::InvalidId(refused) = err else {
+            panic!("expected the refusal of {id:?}, got {err:?}");
+        };
+        assert_eq!(refused, WebdavIdError(id.to_string()));
+    }
+
+    fn assert_send<T: Send>(_: T) {}
+
+    #[test]
+    fn new_applies_the_defaults() {
+        let session = WebdavSession::new(base(), None);
+        assert!(session.user_agent.starts_with("io-webdav/"));
+        assert!(session.principal_url.is_none());
+        assert!(session.calendar_home_set.is_none());
+        assert!(session.addressbook_home_set.is_none());
+        assert_eq!(session.profile, NetProfile::default());
+        assert_eq!(session.layer.alpn, ["http/1.1"]);
+
+        let debug = format!("{session:?}");
+        assert!(debug.contains("https://dav.example.org/"));
+        assert!(debug.contains("user_agent"));
+
+        for proposed in [
+            HttpRedirectDecision::Stop,
+            HttpRedirectDecision::FollowWithAuth,
+        ] {
+            let params = HttpRedirectDecideParams {
+                status: HttpStatusCode(301),
+                method: "PROPFIND".into(),
+                from: base(),
+                to: Url::parse("https://other.example.org/").unwrap(),
+                same_origin: false,
+                proposed,
+            };
+            assert_eq!((session.redirect_decide)(&params), proposed);
+        }
+    }
+
+    /// The session shows its URLs redacted, and never the credential.
+    #[test]
+    fn the_session_debug_redacts_urls_and_the_credential() {
+        let base = Url::parse("https://alice:hunter2@dav.example.org/dav/?token=s3cr3t").unwrap();
+        let mut session = WebdavSession::new(base, Some(basic_auth("alice", "secret")));
+        session.principal_url = Some(Url::parse("https://dav.example.org/p/?key=abc123").unwrap());
+
+        let debug = format!("{session:?}");
+        for secret in ["hunter2", "s3cr3t", "abc123", "YWxpY2U6c2VjcmV0"] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
+        assert!(debug.contains("dav.example.org"), "{debug}");
+    }
+
+    /// Every connection opens with the session's profile and offers the
+    /// ALPN list of its layer, whatever profile the coroutines asked.
+    #[test]
+    fn a_command_connects_with_the_session_profile_and_alpn() {
+        let mut session = discovered();
+        session.profile = NetProfile(3);
+        session.layer.alpn = vec!["h2".to_string()];
+
+        let list = session.run(IO, async |http, base, auth, ua| {
+            caldav_calendar_list(http, base, auth, ua, "/dav/calendars/").await
+        });
+        let run = drive(list, &[multistatus(CALENDARS_XML)]);
+        run.output.expect("list calendars");
+
+        let [connect] = &run.connected[..] else {
+            panic!("expected one connection");
+        };
+        assert_eq!(connect.profile, NetProfile(3));
+        assert_eq!(
+            connect.endpoint,
+            NetEndpoint::Tls {
+                host: "dav.example.org".into(),
+                port: 443,
+                alpn: vec!["h2".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn current_user_principal_discovers_then_caches() {
+        let mut session = session();
+
+        let run = drive(session.principal(IO), &[multistatus(PRINCIPAL_XML)]);
+        let principal = run.output.expect("discovery");
+        assert_eq!(
+            principal.as_str(),
+            "https://dav.example.org/principals/alice/"
+        );
+        assert_eq!(request_lines(&run.written), ["propfind / http/1.1"]);
+
+        let cached = drive(session.principal(IO), &[]);
+        assert_eq!(cached.output.expect("cached"), principal);
+        assert_eq!(cached.asked, 0);
+    }
+
+    #[test]
+    fn current_user_principal_fails_on_an_empty_multistatus() {
+        let mut session = session();
+        let run = drive(session.principal(IO), &[multistatus(EMPTY_XML)]);
+        let err = run.output.unwrap_err();
+        assert!(
+            matches!(err, WebdavClientError::MissingPrincipal),
+            "{err:?}"
+        );
+        assert!(session.principal_url.is_none());
+    }
+
+    #[test]
+    fn calendar_home_set_runs_the_full_discovery_then_caches() {
+        let mut session = session();
+        let reads = [multistatus(PRINCIPAL_XML), multistatus(CALENDAR_HOME_XML)];
+
+        let run = drive(session.calendar_home_discover(IO), &reads);
+        let home = run.output.expect("discovery");
+        assert_eq!(home.as_str(), "https://dav.example.org/dav/calendars/");
+        assert_eq!(
+            request_lines(&run.written),
+            [
+                "propfind / http/1.1",
+                "propfind /principals/alice/ http/1.1"
+            ]
+        );
+
+        let cached = drive(session.calendar_home_discover(IO), &[]);
+        assert_eq!(cached.output.expect("cached"), home);
+        assert_eq!(cached.asked, 0);
+    }
+
+    #[test]
+    fn calendar_home_set_fails_on_an_empty_multistatus() {
+        let mut session = session();
+        let reads = [multistatus(PRINCIPAL_XML), multistatus(EMPTY_XML)];
+        let run = drive(session.calendar_home_discover(IO), &reads);
+        let err = run.output.unwrap_err();
+        assert!(
+            matches!(err, WebdavClientError::MissingCalendarHomeSet),
+            "{err:?}"
+        );
+        assert!(session.calendar_home_set.is_none());
+    }
+
+    #[test]
+    fn addressbook_home_set_runs_the_full_discovery_then_caches() {
+        let mut session = session();
+        let reads = [
+            multistatus(PRINCIPAL_XML),
+            multistatus(ADDRESSBOOK_HOME_XML),
+        ];
+
+        let run = drive(session.addressbook_home_discover(IO), &reads);
+        let home = run.output.expect("discovery");
+        assert_eq!(home.as_str(), "https://dav.example.org/dav/books/");
+        assert_eq!(
+            request_lines(&run.written),
+            [
+                "propfind / http/1.1",
+                "propfind /principals/alice/ http/1.1"
+            ]
+        );
+
+        let cached = drive(session.addressbook_home_discover(IO), &[]);
+        assert_eq!(cached.output.expect("cached"), home);
+        assert_eq!(cached.asked, 0);
+    }
+
+    #[test]
+    fn addressbook_home_set_fails_on_an_empty_multistatus() {
+        let mut session = session();
+        let reads = [multistatus(PRINCIPAL_XML), multistatus(EMPTY_XML)];
+        let run = drive(session.addressbook_home_discover(IO), &reads);
+        let err = run.output.unwrap_err();
+        assert!(
+            matches!(err, WebdavClientError::MissingAddressbookHomeSet),
+            "{err:?}"
+        );
+        assert!(session.addressbook_home_set.is_none());
+    }
+
+    #[test]
+    fn methods_require_the_home_set_cache() {
+        let session = session();
+
+        let calendar = [
+            session.calendar_home().unwrap_err(),
+            session.calendar_path("personal").unwrap_err(),
+        ];
+        for err in calendar {
+            assert!(
+                matches!(err, WebdavClientError::MissingCalendarHomeSet),
+                "{err:?}"
+            );
+        }
+
+        let addressbook = [
+            session.addressbook_home().unwrap_err(),
+            session.addressbook_path("contacts").unwrap_err(),
+        ];
+        for err in addressbook {
+            assert!(
+                matches!(err, WebdavClientError::MissingAddressbookHomeSet),
+                "{err:?}"
+            );
+        }
+    }
+
+    /// A discovery followed to another origin fails naming where it ended:
+    /// the session goes neither on there nor back to its base URL. One
+    /// ending on the base URL's origin gives what it found.
+    #[test]
+    fn a_discovery_followed_to_another_origin_fails_naming_it() {
+        let session = session();
+        let found = Url::parse("https://dav.example.org/principals/alice/").unwrap();
+        let ok = |url: &str| WebdavFollowRedirectsOk {
+            url: Url::parse(url).unwrap(),
+            response: HttpResponse {
+                status: HttpStatusCode(207),
+                version: "HTTP/1.1".into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
+            body: Some(found.clone()),
+        };
+
+        let target = "https://other.example.org/dav/";
+        let err = session.discovered(ok(target)).unwrap_err();
+        let WebdavClientError::DiscoveryRelocated(url) = &err else {
+            panic!("expected DiscoveryRelocated, got {err:?}");
+        };
+        assert_eq!(url.as_str(), target);
+        assert!(err.http_send_error().is_none());
+
+        let followed = session.discovered(ok("https://dav.example.org/dav/"));
+        assert_eq!(followed.unwrap(), Some(found));
+    }
+
+    /// A home set discovery followed to another origin fails the same way,
+    /// the principal cached before it kept.
+    #[test]
+    fn a_home_set_discovery_followed_to_another_origin_fails_naming_it() {
+        let target = "https://other.example.org/principals/alice/";
+        let mut session = session();
+        session.redirect_decide = |_| HttpRedirectDecision::FollowWithoutAuth;
+        let reads = [
+            multistatus(PRINCIPAL_XML),
+            redirect("308 Permanent Redirect", target),
+            multistatus(ADDRESSBOOK_HOME_XML),
+        ];
+
+        let run = drive(session.addressbook_home_discover(IO), &reads);
+        let err = run.output.unwrap_err();
+        assert!(
+            matches!(&err, WebdavClientError::DiscoveryRelocated(url) if url.as_str() == target),
+            "{err:?}"
+        );
+        assert!(session.principal_url.is_some());
+        assert!(session.addressbook_home_set.is_none());
+        assert_eq!(request_lines(&run.written).len(), 3);
+    }
+
+    /// A discovery the session follows on the base URL's origin goes on:
+    /// the principal resolves against the redirect target, a relative href
+    /// included, and the home set is asked at its path on the base URL.
+    #[test]
+    fn a_discovery_followed_on_its_origin_goes_on() {
+        let principal = PRINCIPAL_XML.replace("/principals/alice/", "principals/alice/");
+        let mut session = session();
+        session.redirect_decide = |_| HttpRedirectDecision::FollowWithAuth;
+        let reads = [
+            redirect("301 Moved Permanently", "/dav/"),
+            multistatus(&principal),
+            multistatus(CALENDAR_HOME_XML),
+        ];
+
+        let run = drive(session.calendar_home_discover(IO), &reads);
+        let home = run.output.expect("discovery");
+        assert_eq!(home.as_str(), "https://dav.example.org/dav/calendars/");
+
+        let principal = session.principal_url.as_ref().unwrap();
+        assert_eq!(
+            principal.as_str(),
+            "https://dav.example.org/dav/principals/alice/"
+        );
+        assert_eq!(
+            request_lines(&run.written),
+            [
+                "propfind / http/1.1",
+                "propfind /dav/ http/1.1",
+                "propfind /dav/principals/alice/ http/1.1",
+            ]
+        );
+    }
+
+    /// A principal the server names on another origin, as some servers name
+    /// their partition host, is no relocation: nothing redirected the
+    /// discovery, and the session asks its path on the base URL.
+    #[test]
+    fn a_principal_named_on_another_origin_is_asked_on_the_base_url() {
+        let partition = "https://p52-dav.example.org/principals/alice/";
+        let principal = PRINCIPAL_XML.replace("/principals/alice/", partition);
+        let mut session = session();
+        let reads = [multistatus(&principal), multistatus(CALENDAR_HOME_XML)];
+
+        let run = drive(session.calendar_home_discover(IO), &reads);
+        run.output.expect("discovery");
+        assert_eq!(
+            request_lines(&run.written),
+            [
+                "propfind / http/1.1",
+                "propfind /principals/alice/ http/1.1"
+            ]
+        );
+        assert_eq!(run.connected.len(), 1);
+    }
+
+    /// A coroutine the caller builds runs through the session as its
+    /// commands do, with its base URL, credential and `User-Agent`.
+    #[test]
+    fn a_coroutine_the_caller_runs_goes_through_the_session() {
+        let mut session = session();
+        session.http_auth = Some(SecretString::from("Bearer t0ken"));
+        session.user_agent = "io-webdav/test".into();
+
+        let lent = session.run(IO, async |_, base, auth, ua| {
+            let auth = auth.map(|auth| auth.expose_secret().to_string());
+            (base.clone(), auth, ua.to_string())
+        });
+        let run = drive(lent, &[]);
+
+        assert_eq!(run.asked, 0);
+        let (base, auth, ua) = run.output;
+        assert_eq!(base, self::base());
+        assert_eq!(auth.as_deref(), Some("Bearer t0ken"));
+        assert_eq!(ua, "io-webdav/test");
+    }
+
+    #[test]
+    fn a_refused_property_fails_the_update() {
+        let refused = r#"<d:multistatus xmlns:d="DAV:">
+      <d:response>
+        <d:href>/dav/books/nope/</d:href>
+        <d:propstat>
+          <d:prop><d:displayname/></d:prop>
+          <d:status>HTTP/1.1 403 Forbidden</d:status>
+        </d:propstat>
+      </d:response>
+    </d:multistatus>"#;
+        let out = WebdavProppatchOk {
+            multistatus: parse_multistatus(refused).unwrap(),
+            requested: vec!["displayname"],
+        };
+
+        let err = check_properties_accepted(out).unwrap_err();
+        assert!(matches!(
+            err,
+            WebdavClientError::PropertiesRejected(ref failures) if failures.len() == 1
+        ));
+        assert!(err.to_string().contains("displayname (403)"));
+    }
+
+    #[test]
+    fn a_property_the_server_never_mentions_fails_the_update() {
+        let silent = r#"<multistatus xmlns="DAV:">
+      <response>
+        <href>/dav/books/nope/</href>
+        <propstat>
+          <prop></prop>
+          <status>HTTP/1.1 200 OK</status>
+        </propstat>
+      </response>
+    </multistatus>"#;
+        let out = WebdavProppatchOk {
+            multistatus: parse_multistatus(silent).unwrap(),
+            requested: vec!["displayname", "addressbook-description"],
+        };
+
+        let err = check_properties_accepted(out).unwrap_err();
+        assert!(matches!(
+            err,
+            WebdavClientError::PropertiesIgnored(ref ignored) if ignored.len() == 2
+        ));
+        assert!(err.to_string().contains("displayname"));
+        assert!(err.to_string().contains("addressbook-description"));
+
+        let answered = r#"<multistatus xmlns="DAV:">
+      <response>
+        <href>/dav/books/team/</href>
+        <propstat>
+          <prop><displayname/></prop>
+          <status>HTTP/1.1 200 OK</status>
+        </propstat>
+      </response>
+    </multistatus>"#;
+        let out = WebdavProppatchOk {
+            multistatus: parse_multistatus(answered).unwrap(),
+            requested: vec!["displayname"],
+        };
+        assert!(check_properties_accepted(out).is_ok());
+    }
+
+    #[test]
+    fn listing_caches_the_reports_each_collection_advertises() {
+        let reports = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let books = BTreeSet::from([CarddavAddressbook {
+            id: "contacts".into(),
+            supported_reports: reports(&["addressbook-query"]),
+            ..Default::default()
+        }]);
+        let calendars = BTreeSet::from([CaldavCalendar {
+            id: "personal".into(),
+            supported_reports: reports(&["sync-collection"]),
+            ..Default::default()
+        }]);
+
+        let mut session = discovered();
+        session.cache_addressbook_reports(&books);
+        session.cache_calendar_reports(&calendars);
+
+        let books = &session.addressbook_reports["contacts"];
+        assert!(!books.contains("sync-collection"));
+        assert!(books.contains("addressbook-query"));
+        assert!(session.calendar_reports["personal"].contains("sync-collection"));
+    }
+
+    #[test]
+    fn a_collection_id_climbing_out_of_the_home_set_is_refused() {
+        let session = discovered();
+
+        for &id in CLIMBING_COLLECTION_IDS {
+            assert_refused(session.calendar_path(id).unwrap_err(), id);
+            assert_refused(session.addressbook_path(id).unwrap_err(), id);
+        }
+
+        let path = session.calendar_path("personal").unwrap();
+        assert_eq!(path, "/dav/calendars/personal/");
+    }
+
+    #[test]
+    fn a_resource_id_climbing_out_of_its_collection_is_refused() {
+        for &id in CLIMBING_RESOURCE_IDS {
+            assert_refused(check_resource_ids(&["e.ics", id]).unwrap_err(), id);
+        }
+
+        assert!(check_resource_ids(&["e.ics", "c.vcf"]).is_ok());
+    }
+
+    /// The futures of the async commands move onto a spawned task: a type
+    /// check over any runner, never polled.
+    #[test]
+    fn async_commands_are_send() {
+        #[allow(dead_code)]
+        fn commands_are_send<R: WebdavRunAsync>(app: &mut R, session: &mut WebdavSession) {
+            let opts = CarddavCardListOptions::default();
+            assert_send(app.webdav_current_user_principal(session));
+            assert_send(app.caldav_calendar_home_set(session));
+            assert_send(app.caldav_calendar_list(session));
+            assert_send(app.caldav_item_create(session, "personal", "e.ics", Vec::new()));
+            assert_send(app.caldav_item_multiget(session, "personal", &["e.ics"]));
+            assert_send(app.carddav_card_list(session, "contacts", &opts));
+            assert_send(app.carddav_card_sync(session, "contacts", None, Default::default()));
+        }
+    }
 }

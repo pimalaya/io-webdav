@@ -7,7 +7,7 @@
 
 mod common;
 
-use std::sync::Mutex;
+use std::{slice, sync::Mutex};
 
 use io_webdav::{
     rfc4791::calendar::list::caldav_calendar_list,
@@ -95,11 +95,11 @@ fn hrefs_are_logged_redacted() {
     let skipped = response(&href("/dav/plain/"), "<d:collection/>", "200 OK");
 
     let list = caldav_calendar_list(IO, &base, None, UA, "/dav/");
-    let reply = send(207, &multistatus(std::slice::from_ref(&skipped)));
+    let reply = send(207, &multistatus(slice::from_ref(&skipped)));
     script(list, vec![reply]).output.unwrap();
 
     let list = carddav_addressbook_list(IO, &base, None, UA, "/dav/");
-    let reply = send(207, &multistatus(std::slice::from_ref(&skipped)));
+    let reply = send(207, &multistatus(slice::from_ref(&skipped)));
     script(list, vec![reply]).output.unwrap();
 
     let path = "/dav/contacts/";

@@ -1,42 +1,28 @@
-//! # Scripted hosts
+//! # Hand driver
 //!
-//! Scripted hosts for the integration tests, of the shape every HTTP crate of
-//! the family shares.
+//! The hand driver of the tests of the public coroutines, of the shape
+//! every HTTP crate of the family shares.
 //!
-//! [`script`] answers each HTTP request the coroutine asks with the next
-//! canned reply, of the same kind, and keeps it for the test to look at.
-//! [`Wire`] runs coroutines inside io-http's layer on a test catalogue
-//! whose net module hands canned response bytes, so that a test scripts a
-//! server's answer as it comes on the wire and reads the request bytes
-//! the layer wrote.
+//! [`script`] resumes a coroutine in the test's thread and answers each
+//! HTTP request it asks with the next canned reply, of the same kind, and
+//! keeps it for the test to look at. No socket, no catalogue, no peer.
 
 #![allow(dead_code)]
 
-use std::{
-    future::Future,
-    ops::{Deref, DerefMut},
-    pin::pin,
-};
+use std::{future::Future, pin::pin};
 
 use io_free::{
-    buffer::{ReadBuffer, ReadBuffers},
+    buffer::ReadBuffer,
     pump::{Pump, PumpState},
-    run::Run as _,
 };
 use io_http::{
     coroutine::{
         Http, HttpOutput, HttpRedirectDecideParams, HttpRedirectDecision, HttpSendError, HttpYield,
     },
-    layer::{HttpLayer, http_layer},
     rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
 };
 
-use crate::common::{
-    blocking,
-    net::{NetWire, Read},
-};
-
-/// What a scripted run gave.
+/// What a hand-driven run gave.
 pub struct Run<T> {
     /// The output of the coroutine.
     pub output: T,
@@ -191,77 +177,13 @@ fn kind(reply: Option<&HttpOutput<'static>>) -> &'static str {
     }
 }
 
-/// A blocking catalogue over [`NetWire`] running coroutines inside
-/// io-http's layer, the module reached through `Deref`.
-///
-/// The catalogue and the layer outlive each run, as an application's do, so
-/// that a connection a response left alive serves the next request. The
-/// layer probes no idle connection: a closed one is found by the request
-/// sent on it.
-pub struct Wire {
-    /// The catalogue answering the layer's network requests.
-    pub app: blocking::App<'static>,
-    layer: HttpLayer,
-}
-
-impl Wire {
-    /// A catalogue handing `reads`, each a response's bytes, in order.
-    pub fn new(reads: impl IntoIterator<Item = Vec<u8>>) -> Self {
-        Self::steps(reads.into_iter().map(Read::Bytes))
-    }
-
-    /// A catalogue handing `reads` in order.
-    pub fn steps(reads: impl IntoIterator<Item = Read>) -> Self {
-        let mut layer = HttpLayer::default();
-        layer.probe = false;
-
-        Self {
-            app: app(reads),
-            layer,
-        }
-    }
-
-    /// Runs `coroutine` over [`Http`] inside io-http's layer, answering its
-    /// network requests with the next reads.
-    pub fn run<F: Future>(&mut self, coroutine: F) -> F::Output {
-        let layer = &mut self.layer;
-
-        self.app.run(|io| async move {
-            let inner = pin!(coroutine);
-            http_layer(io, inner, layer).await
-        })
-    }
-}
-
-impl Deref for Wire {
-    type Target = NetWire;
-
-    fn deref(&self) -> &NetWire {
-        &self.app.modules.net
-    }
-}
-
-impl DerefMut for Wire {
-    fn deref_mut(&mut self) -> &mut NetWire {
-        &mut self.app.modules.net
-    }
-}
-
-/// A blocking catalogue whose net module hands `reads` in order.
-pub fn app(reads: impl IntoIterator<Item = Read>) -> blocking::App<'static> {
-    let mut app = blocking::App::new(&());
-    app.buffers = ReadBuffers::new(64, 64 * 1024 * 1024);
-    app.modules.net.reads.extend(reads);
-    app
-}
-
-/// Runs `coroutine` inside io-http's layer against the one response `reply`,
-/// as it comes on the wire; gives the request bytes written, lowercased for
-/// case-insensitive assertions, and the output.
-pub fn exchange<F: Future>(coroutine: F, reply: &[u8]) -> (String, F::Output) {
-    let mut wire = Wire::new([reply.to_vec()]);
-    let output = wire.run(coroutine);
-    (wire.written_lowercase(), output)
+/// Runs `coroutine` by hand against the one response `reply`; gives the
+/// wire bytes of every request it sent, lowercased for case-insensitive
+/// assertions, and the output.
+pub fn exchange<F: Future>(coroutine: F, reply: &HttpResponse) -> (String, F::Output) {
+    let run = script(coroutine, vec![HttpOutput::Send(Ok(reply.clone()))]);
+    let written = run.requests().into_iter().map(wire).collect::<String>();
+    (written.to_lowercase(), run.output)
 }
 
 /// The request `coroutine` sends first, the coroutine dropped there.

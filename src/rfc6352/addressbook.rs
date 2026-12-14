@@ -227,3 +227,148 @@ pub fn addressbook_multiget_body(hrefs: &[String], props: &[WebdavProperty]) -> 
     }
     report_query_body(ADDRESSBOOK_MULTIGET, &[CARDDAV], props, &fragment)
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::{string::ToString, vec};
+
+    use crate::{
+        rfc4918::GETETAG,
+        rfc6352::{addressbook::*, filter::*},
+    };
+
+    #[test]
+    fn property_set_keeps_only_the_present_fields() {
+        let addressbook = CarddavAddressbook {
+            id: "contacts".into(),
+            display_name: Some("Contacts".into()),
+            color: Some("#0000ff".into()),
+            description: Some("Main addressbook".into()),
+            ..Default::default()
+        };
+        let set = property_set(&addressbook);
+        assert_eq!(set.len(), 3);
+        assert_eq!(set[0], (DISPLAYNAME, WebdavPropValue::Text("Contacts")));
+
+        assert!(property_set(&CarddavAddressbook::default()).is_empty());
+    }
+
+    #[test]
+    fn addressbook_query_body_carries_the_allof_filter() {
+        let body = addressbook_query_body(&[GETETAG], &CarddavFilter::default(), None);
+        let xml = core::str::from_utf8(&body).unwrap();
+        assert!(xml.contains("<C:addressbook-query"));
+        assert!(xml.contains("<C:filter test=\"allof\"></C:filter></C:addressbook-query>"));
+    }
+
+    #[test]
+    fn addressbook_query_body_serializes_the_filter_then_the_limit() {
+        let filter = CarddavFilter {
+            test: CarddavFilterTest::AnyOf,
+            props: vec![
+                CarddavPropFilter {
+                    name: "EMAIL".into(),
+                    test: CarddavFilterTest::AllOf,
+                    cond: CarddavPropCond::Match {
+                        texts: vec![CarddavTextMatch {
+                            value: "a&b<c>".into(),
+                            negate: true,
+                            collation: Some("i;\"octet\"".into()),
+                            ..Default::default()
+                        }],
+                        params: vec![],
+                    },
+                },
+                CarddavPropFilter {
+                    name: "NICKNAME".into(),
+                    test: CarddavFilterTest::AnyOf,
+                    cond: CarddavPropCond::IsNotDefined,
+                },
+                CarddavPropFilter {
+                    name: "TEL".into(),
+                    test: CarddavFilterTest::AnyOf,
+                    cond: CarddavPropCond::Match {
+                        texts: vec![],
+                        params: vec![
+                            CarddavParamFilter {
+                                name: "PREF".into(),
+                                cond: None,
+                            },
+                            CarddavParamFilter {
+                                name: "X-SKIP".into(),
+                                cond: Some(CarddavParamCond::IsNotDefined),
+                            },
+                            CarddavParamFilter {
+                                name: "TYPE".into(),
+                                cond: Some(CarddavParamCond::TextMatch(CarddavTextMatch {
+                                    value: "cell".into(),
+                                    match_type: CarddavMatchType::Equals,
+                                    ..Default::default()
+                                })),
+                            },
+                        ],
+                    },
+                },
+                CarddavPropFilter {
+                    name: "FN".into(),
+                    test: CarddavFilterTest::AnyOf,
+                    cond: CarddavPropCond::Match {
+                        texts: vec![
+                            CarddavTextMatch {
+                                value: "jo".into(),
+                                match_type: CarddavMatchType::StartsWith,
+                                ..Default::default()
+                            },
+                            CarddavTextMatch {
+                                value: "doe".into(),
+                                match_type: CarddavMatchType::EndsWith,
+                                ..Default::default()
+                            },
+                        ],
+                        params: vec![],
+                    },
+                },
+            ],
+        };
+
+        let body = addressbook_query_body(&[GETETAG], &filter, NonZeroU32::new(10));
+        let xml = core::str::from_utf8(&body).unwrap();
+
+        let expected = concat!(
+            "<C:filter test=\"anyof\">",
+            "<C:prop-filter name=\"EMAIL\" test=\"allof\">",
+            "<C:text-match collation=\"i;&quot;octet&quot;\" negate-condition=\"yes\" ",
+            "match-type=\"contains\">a&amp;b&lt;c&gt;</C:text-match>",
+            "</C:prop-filter>",
+            "<C:prop-filter name=\"NICKNAME\" test=\"anyof\"><C:is-not-defined/></C:prop-filter>",
+            "<C:prop-filter name=\"TEL\" test=\"anyof\">",
+            "<C:param-filter name=\"PREF\"/>",
+            "<C:param-filter name=\"X-SKIP\"><C:is-not-defined/></C:param-filter>",
+            "<C:param-filter name=\"TYPE\">",
+            "<C:text-match match-type=\"equals\">cell</C:text-match>",
+            "</C:param-filter>",
+            "</C:prop-filter>",
+            "<C:prop-filter name=\"FN\" test=\"anyof\">",
+            "<C:text-match match-type=\"starts-with\">jo</C:text-match>",
+            "<C:text-match match-type=\"ends-with\">doe</C:text-match>",
+            "</C:prop-filter>",
+            "</C:filter>",
+            "<C:limit><C:nresults>10</C:nresults></C:limit>",
+            "</C:addressbook-query>",
+        );
+        assert!(xml.ends_with(expected), "{xml}");
+    }
+
+    #[test]
+    fn addressbook_multiget_body_lists_escaped_hrefs() {
+        let hrefs = vec![
+            "/dav/books/contacts/alice.vcf".to_string(),
+            "/dav/books/contacts/a&b.vcf".to_string(),
+        ];
+        let body = addressbook_multiget_body(&hrefs, &[GETETAG]);
+        let xml = core::str::from_utf8(&body).unwrap();
+        assert!(xml.contains("<C:addressbook-multiget"));
+        assert!(xml.contains("<D:href>/dav/books/contacts/alice.vcf</D:href>"));
+        assert!(xml.contains("<D:href>/dav/books/contacts/a&amp;b.vcf</D:href>"));
+    }
+}

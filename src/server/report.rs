@@ -538,3 +538,166 @@ fn card_text_match(node: &XmlNode<'_>) -> Result<CarddavTextMatch, WebdavBodyPar
         collation: node.attr("collation"),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::server::report::*;
+
+    #[test]
+    fn reports_read_the_rfc_4791_examples() {
+        let multiget = br#"<?xml version="1.0" encoding="utf-8" ?>
+   <C:calendar-multiget xmlns:D="DAV:"
+                        xmlns:C="urn:ietf:params:xml:ns:caldav">
+     <D:prop>
+       <D:getetag/>
+       <C:calendar-data/>
+     </D:prop>
+     <D:href>/bernard/work/abcd1.ics</D:href>
+     <D:href>/bernard/work/mtg1.ics</D:href>
+   </C:calendar-multiget>"#;
+        let WebdavReportParams::CalendarMultiget(multiget) = parse_report(multiget).unwrap() else {
+            panic!("not a multiget");
+        };
+        assert_eq!(multiget.hrefs.len(), 2);
+
+        let expand = br#"<?xml version="1.0" encoding="utf-8" ?>
+   <C:calendar-query xmlns:D="DAV:"
+                     xmlns:C="urn:ietf:params:xml:ns:caldav">
+     <D:prop>
+       <C:calendar-data>
+         <C:expand start="20060103T000000Z"
+                   end="20060105T000000Z"/>
+       </C:calendar-data>
+     </D:prop>
+     <C:filter>
+       <C:comp-filter name="VCALENDAR">
+         <C:comp-filter name="VEVENT">
+           <C:time-range start="20060103T000000Z"
+                         end="20060105T000000Z"/>
+         </C:comp-filter>
+       </C:comp-filter>
+     </C:filter>
+     <C:timezone>BEGIN:VCALENDAR</C:timezone>
+   </C:calendar-query>"#;
+        let WebdavReportParams::CalendarQuery(query) = parse_report(expand).unwrap() else {
+            panic!("not a query");
+        };
+        let data = query.data.unwrap();
+        assert_eq!(
+            data.expand,
+            Some(CaldavTimeRange {
+                start: Some("20060103T000000Z".into()),
+                end: Some("20060105T000000Z".into()),
+            })
+        );
+        assert!(data.xml.starts_with("<C:calendar-data xmlns:C="));
+        assert_eq!(query.timezone.as_deref(), Some("BEGIN:VCALENDAR"));
+
+        let freebusy = br#"<?xml version="1.0" encoding="utf-8" ?>
+   <C:free-busy-query xmlns:C="urn:ietf:params:xml:ns:caldav">
+     <C:time-range start="20060104T140000Z"
+                     end="20060105T220000Z"/>
+   </C:free-busy-query>"#;
+        assert_eq!(
+            parse_report(freebusy).unwrap(),
+            WebdavReportParams::FreeBusyQuery(CaldavTimeRange {
+                start: Some("20060104T140000Z".into()),
+                end: Some("20060105T220000Z".into()),
+            })
+        );
+
+        let unbounded = b"<C:free-busy-query xmlns:C='urn:ietf:params:xml:ns:caldav'>\
+                      <C:time-range/></C:free-busy-query>";
+        assert!(matches!(
+            parse_report(unbounded).unwrap_err(),
+            WebdavBodyParseError::Missing(_)
+        ));
+    }
+
+    #[test]
+    fn reports_read_the_rfc_6352_example() {
+        let query = br#"<?xml version="1.0" encoding="utf-8" ?>
+   <C:addressbook-query xmlns:D="DAV:"
+                     xmlns:C="urn:ietf:params:xml:ns:carddav">
+     <D:prop>
+       <D:getetag/>
+       <C:address-data>
+         <C:prop name="VERSION"/>
+         <C:prop name="UID"/>
+       </C:address-data>
+     </D:prop>
+     <C:filter test="anyof">
+       <C:prop-filter name="FN">
+         <C:text-match collation="i;unicode-casemap"
+                       match-type="contains"
+         >daboo</C:text-match>
+       </C:prop-filter>
+       <C:prop-filter name="EMAIL">
+         <C:text-match collation="i;unicode-casemap"
+                       match-type="contains"
+         >daboo</C:text-match>
+       </C:prop-filter>
+     </C:filter>
+   </C:addressbook-query>"#;
+        let WebdavReportParams::AddressbookQuery(query) = parse_report(query).unwrap() else {
+            panic!("not a query");
+        };
+        assert_eq!(query.filter.test, CarddavFilterTest::AnyOf);
+        assert_eq!(query.filter.props.len(), 2);
+        let CarddavPropCond::Match { texts, .. } = &query.filter.props[0].cond else {
+            panic!("not a match");
+        };
+        assert_eq!(texts[0].value, "daboo");
+        assert_eq!(texts[0].match_type, CarddavMatchType::Contains);
+        assert!(query.data.unwrap().xml.contains("<C:prop name=\"UID\"/>"));
+        assert_eq!(query.limit, None);
+
+        let bad = b"<C:addressbook-query xmlns:D='DAV:' xmlns:C='urn:ietf:params:xml:ns:carddav'>\
+                <D:prop/><C:filter test='some'/></C:addressbook-query>";
+        assert!(matches!(
+            parse_report(bad).unwrap_err(),
+            WebdavBodyParseError::Invalid {
+                element: "test",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn sync_collection_reads_the_rfc_6578_example() {
+        let body = br#"<?xml version="1.0" encoding="utf-8" ?>
+     <D:sync-collection xmlns:D="DAV:">
+       <D:sync-token>http://example.com/ns/sync/1233</D:sync-token>
+       <D:sync-level>infinite</D:sync-level>
+       <D:limit><D:nresults>100</D:nresults></D:limit>
+       <D:prop>
+         <D:getetag/>
+       </D:prop>
+     </D:sync-collection>"#;
+        let WebdavReportParams::SyncCollection(sync) = parse_report(body).unwrap() else {
+            panic!("not a sync-collection");
+        };
+        assert_eq!(sync.level, WebdavSyncLevel::Infinite);
+        assert_eq!(sync.limit, NonZeroU32::new(100));
+
+        let bad = b"<D:sync-collection xmlns:D='DAV:'><D:sync-token/>\
+                <D:sync-level>2</D:sync-level><D:prop/></D:sync-collection>";
+        assert!(matches!(
+            parse_report(bad).unwrap_err(),
+            WebdavBodyParseError::Invalid { .. }
+        ));
+
+        let other = b"<x:report xmlns:x='urn:x'/>";
+        assert_eq!(
+            parse_report(other).unwrap(),
+            WebdavReportParams::Other(WebdavName {
+                ns: "urn:x".into(),
+                local: "report".into(),
+            })
+        );
+        assert_eq!(
+            parse_report(b"").unwrap_err(),
+            WebdavBodyParseError::Missing("report")
+        );
+    }
+}

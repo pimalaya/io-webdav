@@ -6,7 +6,7 @@ status: current
 
 # Coroutines
 
-Every network exchange in io-webdav is an I/O-free `async fn` on io-free. The host answers the HTTP exchanges it asks, so the same logic runs blocking, async, or against scripted responses in tests.
+Every network exchange in io-webdav is an I/O-free `async fn` on io-free. The host answers the HTTP exchanges it asks, so the same logic runs blocking, async, or driven by hand in its tests.
 
 ### Requirement: Coroutine contract
 Every coroutine SHALL be an `async fn` taking an io-free `Io` token first, bounded by the requests it asks: `Yields<HttpSend>`, plus `Yields<HttpRedirectDecide>` for the discovery coroutines. It SHALL perform no I/O itself, every request going up as an `HttpSend` with the default network profile, an owned response coming back.

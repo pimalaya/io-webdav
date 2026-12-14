@@ -21,10 +21,11 @@
 //! # fn main() {
 //! use std::sync::Arc;
 //!
+//! use io_free::app;
 //! use io_net_std::view::NetView;
 //! use io_webdav::client::{WebdavRun, WebdavSession};
 //!
-//! io_free::app! {
+//! app! {
 //!     net: io_net_std;
 //!     env: io_env_std;
 //! }

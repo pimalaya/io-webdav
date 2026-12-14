@@ -34,6 +34,7 @@
 //!   │ → REPORT enum       (etag-only spine)                        │
 //!   │ → REPORT multiget   (batch bodies)                           │
 //!   │ → REPORT sync       (initial sync-collection)                │
+//!   │ → PROPFIND sync     (the fallback, the same members)         │
 //!   │ → REPORT sync       (unknown token: refused or full resync)  │
 //!   │ → GET read          (fetch raw iCalendar)                    │
 //!   │ → PUT update        (bump the event, If-Match)               │
@@ -59,6 +60,7 @@
 use core::fmt::Debug;
 
 use std::{
+    collections::BTreeSet,
     panic::{self, AssertUnwindSafe},
     sync::{
         Arc,
@@ -67,7 +69,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use io_free::run::Run;
+use io_free::{app, run::Run};
 use io_http::{
     client::HttpRun, layer::HttpLayer, rfc6750::bearer::HttpAuthBearer,
     rfc8615::well_known::http_well_known_request, rfc9110::send::HttpRedirect,
@@ -83,7 +85,9 @@ use io_webdav::{
         CarddavFilter, CarddavFilterTest, CarddavMatchType, CarddavPropCond, CarddavPropFilter,
         CarddavTextMatch,
     },
-    rfc6578::sync_collection::{WebdavSyncCollectionError, WebdavSyncDelta},
+    rfc6578::sync_collection::{
+        WebdavSyncCollectionError, WebdavSyncCollectionOptions, WebdavSyncDelta,
+    },
 };
 use secrecy::SecretString;
 use url::Url;
@@ -96,7 +100,7 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 /// with the `valid-sync-token` precondition.
 const UNKNOWN_SYNC_TOKEN: &str = "http://io-webdav.invalid/sync/0";
 
-io_free::app! {
+app! {
     net: io_net_std;
     env: io_env_std;
 }
@@ -434,6 +438,24 @@ fn caldav_body(client: &mut Live, cal_id: &str, item_id: &str, item_name: &str) 
     assert!(
         initial.changed.iter().any(|c| c.href.contains(item_id)),
         "created event {item_id} missing from initial sync"
+    );
+    let fallback = client
+        .app
+        .caldav_item_sync(
+            &mut client.session,
+            cal_id,
+            None,
+            WebdavSyncCollectionOptions { fallback: true },
+        )
+        .expect("fallback enumeration");
+    assert_eq!(
+        changed_hrefs(&fallback),
+        changed_hrefs(&initial),
+        "the PROPFIND fallback enumerated other members than the REPORT"
+    );
+    assert!(
+        fallback.sync_token.is_none(),
+        "the fallback returned a token"
     );
     let sync_token = initial.sync_token.expect("initial sync returned no token");
 
@@ -938,6 +960,24 @@ fn carddav_body(client: &mut Live, book_id: &str, card_id: &str, card_name: &str
         initial.changed.iter().any(|c| c.href.contains(card_id)),
         "created card {card_id} missing from initial sync"
     );
+    let fallback = client
+        .app
+        .carddav_card_sync(
+            &mut client.session,
+            book_id,
+            None,
+            WebdavSyncCollectionOptions { fallback: true },
+        )
+        .expect("fallback enumeration");
+    assert_eq!(
+        changed_hrefs(&fallback),
+        changed_hrefs(&initial),
+        "the PROPFIND fallback enumerated other members than the REPORT"
+    );
+    assert!(
+        fallback.sync_token.is_none(),
+        "the fallback returned a token"
+    );
     let sync_token = initial.sync_token.expect("initial sync returned no token");
 
     // --- REPORT sync-collection (unknown token, RFC 6578 section 3.2) ---
@@ -1316,6 +1356,11 @@ impl CarddavCardsBody<'_> {
 
 /// Builds a minimal single-event iCalendar object (CRLF line endings, as
 /// required by RFC 5545 §3.1).
+/// The hrefs of the members `delta` reports changed.
+fn changed_hrefs(delta: &WebdavSyncDelta) -> BTreeSet<&str> {
+    delta.changed.iter().map(|c| c.href.as_str()).collect()
+}
+
 fn build_ics(uid: &str, summary: &str) -> String {
     [
         "BEGIN:VCALENDAR",

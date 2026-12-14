@@ -136,3 +136,59 @@ pub fn parse_lockinfo(body: &[u8]) -> Result<Option<WebdavLockInfo>, WebdavBodyP
     let owner = root.dav("owner").map(|owner| tree.raw(owner));
     Ok(Some(WebdavLockInfo { scope, owner }))
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::server::lock::*;
+
+    #[test]
+    fn lockinfo_reads_the_rfc_4918_example() {
+        let body = br#"<?xml version="1.0" encoding="utf-8" ?>
+     <D:lockinfo xmlns:D='DAV:'>
+       <D:lockscope><D:exclusive/></D:lockscope>
+       <D:locktype><D:write/></D:locktype>
+       <D:owner>
+         <D:href>http://example.org/~ejw/contact.html</D:href>
+       </D:owner>
+     </D:lockinfo>"#;
+        let info = parse_lockinfo(body).unwrap().unwrap();
+        assert_eq!(info.scope, WebdavLockScope::Exclusive);
+        let owner = info.owner.unwrap();
+        assert!(owner.starts_with("<D:owner xmlns:D=\"DAV:\">"));
+        assert!(owner.contains("contact.html</D:href>"));
+
+        assert_eq!(parse_lockinfo(b"").unwrap(), None);
+
+        let shared = b"<lockinfo xmlns='DAV:'><lockscope><shared/></lockscope>\
+                   <locktype><write/></locktype></lockinfo>";
+        assert_eq!(
+            parse_lockinfo(shared).unwrap(),
+            Some(WebdavLockInfo {
+                scope: WebdavLockScope::Shared,
+                owner: None,
+            })
+        );
+
+        let read = b"<lockinfo xmlns='DAV:'><lockscope><shared/></lockscope>\
+                 <locktype><read/></locktype></lockinfo>";
+        assert!(matches!(
+            parse_lockinfo(read).unwrap_err(),
+            WebdavBodyParseError::Invalid {
+                element: "locktype",
+                ..
+            }
+        ));
+
+        let lock = WebdavActiveLock {
+            scope: WebdavLockScope::Shared,
+            depth: WebdavDepth::Zero,
+            owner: None,
+            timeout: Some(WebdavTimeout::Infinite),
+            token: "urn:uuid:1".into(),
+            root: "/a".into(),
+        };
+        let body = lock.lock_body();
+        assert!(body.contains("<D:lockscope><D:shared/></D:lockscope><D:depth>0</D:depth>"));
+        assert!(body.contains("<D:timeout>Infinite</D:timeout>"));
+    }
+}

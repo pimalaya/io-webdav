@@ -244,13 +244,22 @@ fn entity_tag(etag: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use io_http::rfc7617::basic::HttpAuthBasic;
     use secrecy::SecretString;
     use url::Url;
 
     use crate::rfc4918::request::*;
 
+    const UA: &str = "io-webdav/test";
+
     fn base() -> Url {
         Url::parse("https://dav.example.org/dav/").unwrap()
+    }
+
+    fn basic_auth(username: &str, password: &str) -> SecretString {
+        let password = SecretString::from(password);
+        let basic = HttpAuthBasic::new(username, password).expect("no colon in username");
+        SecretString::from(basic.to_authorization())
     }
 
     #[test]
@@ -298,5 +307,76 @@ mod tests {
             .iter()
             .find(|(name, _)| name == "Authorization");
         assert!(auth.is_none(), "{:?}", request.headers);
+    }
+
+    #[test]
+    fn request_carries_host_port_auth_and_conditional_headers() {
+        let base = Url::parse("https://dav.example.org:8443/dav/").unwrap();
+        let auth = basic_auth("alice", "secret");
+        let request = WebdavRequest::put(&base, Some(&auth), UA, "file.ics")
+            .content_type_ical()
+            .if_match("etag-1")
+            .if_none_match("*")
+            .body(b"BEGIN:VCALENDAR".to_vec());
+
+        let headers = &request.headers;
+        let header = |name: &str| {
+            headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        };
+
+        assert_eq!(request.method, "PUT");
+        assert_eq!(header("Host"), Some("dav.example.org:8443"));
+        assert_eq!(header("User-Agent"), Some(UA));
+        assert_eq!(header("Content-Type"), Some("text/calendar; charset=utf-8"));
+        assert_eq!(header("If-Match"), Some("\"etag-1\""));
+        assert_eq!(header("If-None-Match"), Some("*"));
+        assert!(header("Authorization").unwrap().starts_with("Basic "));
+        assert_eq!(request.body, b"BEGIN:VCALENDAR");
+    }
+
+    #[test]
+    fn request_passes_quoted_and_weak_etags_through() {
+        let request = WebdavRequest::delete(&base(), None, UA, "x")
+            .if_match("\"already-quoted\"")
+            .body(Vec::new());
+        assert!(
+            request
+                .headers
+                .iter()
+                .any(|(n, v)| n == "If-Match" && v == "\"already-quoted\"")
+        );
+
+        let request = WebdavRequest::delete(&base(), None, UA, "x")
+            .if_match("W/\"weak\"")
+            .body(Vec::new());
+        assert!(
+            request
+                .headers
+                .iter()
+                .any(|(n, v)| n == "If-Match" && v == "W/\"weak\"")
+        );
+    }
+
+    #[test]
+    fn request_against_a_hostless_url_omits_the_host_header() {
+        let base = Url::parse("urn:example:dav").unwrap();
+        let request = WebdavRequest::options(&base, None, UA, "").body(Vec::new());
+        assert!(request.headers.iter().all(|(n, _)| n != "Host"));
+    }
+
+    #[test]
+    fn content_type_shortcuts_set_the_expected_values() {
+        let request = WebdavRequest::put(&base(), None, UA, "x.vcf")
+            .content_type_vcard()
+            .body(Vec::new());
+        assert!(
+            request
+                .headers
+                .iter()
+                .any(|(n, v)| n == "Content-Type" && v == "text/vcard; charset=utf-8")
+        );
     }
 }

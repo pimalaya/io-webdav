@@ -13,9 +13,9 @@ Everything below documents only what differs from the Pimalaya standards.
 
 ## Coverage
 
-The offline test suites (tests/rfc4918, rfc4791, rfc5397, rfc6352, rfc6578, client, logs) resume every coroutine and command against scripted HTTP responses, every behaviour the spec states pinned by a test. Coverage is measured with cargo-tarpaulin (LLVM engine), locally and in CI; no line target is held.
+The crate tests on two levels (GUIDELINES tests-002). Unit tests live in the closing `#[cfg(test)] mod tests` of the file they test and touch no network: the pure functions (parsers, body builders, paths, id checks, errors), and the session's own coroutines (`WebdavSession::run`, the principal and home set discoveries) driven by hand over io-net's vocabulary in src/client.rs, each connect, write and read answered in process. The public coroutines are driven by hand from tests/ (rfc4918, rfc4791, rfc5397, rfc6352, rfc6578, server), sharing one hand driver; tests/logs.rs, which installs a capturing logger, stays alone in its binary. Every behaviour the spec states is pinned by a test. Coverage is measured with cargo-tarpaulin (LLVM engine), locally and in CI; no line target is held.
 
-The scripted hosts every HTTP crate of the family shares (`script`, `Run`, `send`, `ok`, `send_with`, `fail`, `decide`) live in tests/common/script.rs rather than src/script.rs: the suites driving them are integration tests, which cannot reach a `#[cfg(test)]` module of the library. Each test binary compiles tests/common on its own and uses a part of it, hence its `#![allow(dead_code)]`. The commands run on test catalogues (`app!` and `app_async!`) over the wire net module of tests/common/net.rs, which hands canned response bytes and keeps what was written.
+The hand driver every HTTP crate of the family shares (`script`, `Run`, `send`, `ok`, `send_with`, `fail`, `decide`, `exchange`) lives in tests/common/script.rs: it resumes a coroutine in the test's thread and answers each HTTP request with the next canned reply, with no socket, catalogue or peer. Each test binary compiles tests/common on its own and uses a part of it, hence its `#![allow(dead_code)]`. No module stands in for a host or the network: the commands of `WebdavRun` run against real servers only, in the live suites below.
 
 ## Live provider tests
 

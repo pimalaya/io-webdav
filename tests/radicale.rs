@@ -14,15 +14,20 @@
 //! The bootstrap script runs Radicale in a container with a single htpasswd
 //! user (`test` / `test`) over plain HTTP on host port 5232.
 
-use std::sync::{Mutex, MutexGuard};
-
 mod common;
+
+use std::{
+    env,
+    sync::{Mutex, MutexGuard},
+};
+
+use crate::common::{basic_auth, live};
 
 const BASE_URL: &str = "http://localhost:5232/";
 
 /// The server under test: [`BASE_URL`] unless `RADICALE_URL` names another.
 fn base_url() -> String {
-    std::env::var("RADICALE_URL").unwrap_or_else(|_| BASE_URL.to_owned())
+    env::var("RADICALE_URL").unwrap_or_else(|_| BASE_URL.to_owned())
 }
 
 /// Runs one test at a time: Radicale answers 500 to a listing of the home
@@ -37,7 +42,7 @@ fn alone() -> MutexGuard<'static, ()> {
 #[ignore = "requires a running Radicale instance on localhost:5232 and --ignored"]
 fn caldav() {
     let _alone = alone();
-    common::live::caldav(&base_url(), Some(common::basic_auth("test", "test")));
+    live::caldav(&base_url(), Some(basic_auth("test", "test")));
 }
 
 /// An item moved between two calendars, on a client reopening its connection.
@@ -45,7 +50,7 @@ fn caldav() {
 #[ignore = "requires a running Radicale instance on localhost:5232 and --ignored"]
 fn caldav_move() {
     let _alone = alone();
-    common::live::caldav_move(&base_url(), Some(common::basic_auth("test", "test")));
+    live::caldav_move(&base_url(), Some(basic_auth("test", "test")));
 }
 
 /// Full CardDAV addressbook/card CRUD against Radicale.
@@ -53,5 +58,5 @@ fn caldav_move() {
 #[ignore = "requires a running Radicale instance on localhost:5232 and --ignored"]
 fn carddav() {
     let _alone = alone();
-    common::live::carddav(&base_url(), Some(common::basic_auth("test", "test")));
+    live::carddav(&base_url(), Some(basic_auth("test", "test")));
 }
