@@ -38,8 +38,8 @@ Covering tests checked in the working trees on 2026-12-14, for the final sweep.
 | Row (tests/client.rs) | Covering repository and test |
 |---|---|
 | every_request_carries_the_credential | io-webdav src/rfc4918/request.rs request_carries_host_port_auth_and_conditional_headers; tests/radicale.rs caldav, tests/fastmail.rs caldav |
-| connect_rejects_unsupported_schemes | io-http tests/layer.rs url_scheme_is_checked_before_connecting |
-| connect_opens_plain_tcp_for_http | io-http tests/layer.rs send_reuses_the_connection_of_its_origin; tests/radicale.rs caldav, tests/stalwart.rs caldav |
+| connect_rejects_unsupported_schemes | io-http src/layer.rs origin_refuses_a_scheme_other_than_http_and_https |
+| connect_opens_plain_tcp_for_http | io-http src/layer.rs endpoint_is_tcp_for_http_and_tls_offering_the_alpn_for_https; tests/radicale.rs caldav, tests/stalwart.rs caldav |
 | a_refused_connection_surfaces_as_a_connect_failure | io-http tests/layer.rs refused_connection_fails_with_connect |
 | http_failures_surface_as_send_errors | io-webdav tests/rfc4918.rs send_raw_maps_failure_statuses_to_http_status |
 | discovery_http_failures_surface_as_follow_redirects_errors | io-webdav tests/rfc5397.rs discovery_maps_failure_statuses |
@@ -48,16 +48,16 @@ Covering tests checked in the working trees on 2026-12-14, for the final sweep.
 | calendar_methods_run_their_coroutines, item_methods_run_their_coroutines | io-webdav tests/common/live.rs caldav through tests/radicale.rs, tests/stalwart.rs, tests/fastmail.rs caldav; tests/rfc4791.rs |
 | addressbook_methods_run_their_coroutines, card_methods_run_their_coroutines | io-webdav tests/common/live.rs carddav through the same suites; tests/rfc6352.rs |
 | sync_cards_enumerates_with_the_fallback_when_asked | io-webdav tests/rfc6578.rs the_fallback_enumerates_with_a_propfind_and_no_token; tests/common/live.rs carddav_body (gap 2) |
-| a_request_after_the_server_closed_goes_on_a_fresh_connection | io-http tests/layer.rs send_reopens_a_connection_the_server_refused_to_keep |
+| a_request_after_the_server_closed_goes_on_a_fresh_connection | io-http src/layer.rs keep_keeps_one_connection_per_origin_while_the_server_allows_it |
 | a_client_given_a_way_to_reconnect_resends_once | io-http tests/layer.rs reused_connection_lost_before_the_response_is_retried |
-| a_write_meeting_a_reset_socket_is_resent | io-http tests/layer.rs reused_connection_failing_the_write_is_retried |
-| a_read_meeting_a_reset_socket_is_resent | io-http tests/layer.rs reused_connection_reset_before_the_response_is_retried |
-| a_request_is_resent_once_at_most | io-http tests/layer.rs retry_lost_too_is_not_retried_again |
-| a_failed_reconnect_surfaces | io-http tests/layer.rs retry_failing_to_connect_fails_with_connect |
-| a_write_lost_on_a_reused_connection_is_sent_once | io-http tests/layer.rs methods_left_out_on_a_lost_reused_connection_are_not_retried |
-| a_create_lost_on_a_reused_connection_fails_with_the_network_error, a_delete_lost_on_a_reused_connection_fails_with_the_network_error | io-http tests/layer.rs put_and_delete_on_a_lost_reused_connection_fail_with_the_network_error |
-| a_discovery_request_is_resent_too | io-http tests/layer.rs propfind_on_a_lost_reused_connection_is_retried |
-| a_coroutine_the_caller_runs_is_resent_too | io-http tests/layer.rs webdav_safe_methods_on_a_lost_reused_connection_are_retried |
+| a_write_meeting_a_reset_socket_is_resent | io-http src/layer.rs after_error_resends_a_safe_request_lost_with_a_reused_connection |
+| a_read_meeting_a_reset_socket_is_resent | io-http src/layer.rs after_error_resends_a_safe_request_lost_with_a_reused_connection; io-http tests/layer.rs reused_connection_lost_before_the_response_is_retried |
+| a_request_is_resent_once_at_most | io-http src/layer.rs after_error_fails_on_a_new_connection |
+| a_failed_reconnect_surfaces | io-http tests/layer.rs refused_connection_fails_with_connect (the HttpLayer::connect the resend goes through) |
+| a_write_lost_on_a_reused_connection_is_sent_once | io-http src/layer.rs after_error_fails_a_write_lost_with_a_reused_connection |
+| a_create_lost_on_a_reused_connection_fails_with_the_network_error, a_delete_lost_on_a_reused_connection_fails_with_the_network_error | io-http src/layer.rs after_error_fails_a_write_lost_with_a_reused_connection; io-http src/coroutine.rs http_send_error_finds_a_failure_never_a_refusal |
+| a_discovery_request_is_resent_too | io-http src/layer.rs after_error_resends_a_safe_request_lost_with_a_reused_connection |
+| a_coroutine_the_caller_runs_is_resent_too | io-http src/layer.rs after_error_resends_a_safe_request_lost_with_a_reused_connection |
 | collection_requests_keep_the_trailing_slash, a_clean_id_addresses_the_path_it_did_before | io-webdav src/rfc4918.rs a_clean_collection_id_keeps_its_path, a_collection_path_takes_an_id_starting_with_a_slash_as_is |
 | move_item_addresses_both_calendars | io-webdav tests/rfc4791.rs move_item_moves_the_resource_without_overwriting; tests/radicale.rs and tests/fastmail.rs caldav_move |
 | an_id_holding_reserved_bytes_is_sent_percent_encoded | io-webdav src/rfc4918.rs a_relative_collection_id_is_percent_encoded, src/rfc4791/item.rs item_join_path_percent_encodes_what_a_segment_cannot_hold, src/rfc6352/addressbook.rs addressbook_multiget_body_lists_escaped_hrefs |
