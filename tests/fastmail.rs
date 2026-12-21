@@ -72,3 +72,15 @@ fn pim_carddav() {
     let server = "https://carddav.fastmail.com/dav/";
     pim::carddav(server, auth, &password, None, PIM_CHECKS);
 }
+
+/// Every capability of the CalDAV binding of io-pim.
+#[cfg(feature = "pim")]
+#[test]
+#[ignore = "requires FASTMAIL_{EMAIL,APP_PASSWORD} env vars and --ignored"]
+fn pim_caldav() {
+    let email = env::var("FASTMAIL_EMAIL").expect("FASTMAIL_EMAIL not set");
+    let password = env::var("FASTMAIL_APP_PASSWORD").expect("FASTMAIL_APP_PASSWORD not set");
+    let auth = WebdavPimAuth::Basic { username: email };
+    let server = "https://caldav.fastmail.com/dav/";
+    pim::caldav::caldav(server, auth, &password, None, PIM_CHECKS);
+}

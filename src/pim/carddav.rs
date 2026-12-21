@@ -37,9 +37,9 @@ use io_pim::{
     collection::{
         PimCollection, PimCollectionCreateParams, PimCollectionCreated, PimCollectionDeleteParams,
         PimCollectionDeleted, PimCollectionListParams, PimCollectionUpdateParams,
-        PimCollectionUpdated, PimCollections, PimItem, PimItemAddParams, PimItemAdded,
-        PimItemDeleteParams, PimItemDeleted, PimItemGetParams, PimItemListParams, PimItemRead,
-        PimItemUpdateParams, PimItemUpdated, PimItems,
+        PimCollectionUpdated, PimCollections, PimItemAddParams, PimItemAdded, PimItemDeleteParams,
+        PimItemDeleted, PimItemGetParams, PimItemListParams, PimItemRead, PimItemUpdateParams,
+        PimItemUpdated, PimItems,
     },
     contact::{
         PimAddressbookCreate, PimAddressbookDelete, PimAddressbookList, PimAddressbookUpdate,
@@ -55,7 +55,7 @@ use crate::{
     client::{WebdavSession, check_properties_accepted, error::WebdavClientError},
     pim::{
         WebdavPimAuth, WebdavPimListed, WebdavPimRoot, WebdavPimService, asks_listing, is_missing,
-        lacks_collection, uuid_v4,
+        item, lacks_collection, uuid_v4,
     },
     rfc4918::{check_collection_id, check_resource_id},
     rfc6352::{
@@ -203,7 +203,7 @@ impl<V: NetIo> PimSessionOpen<V> for CarddavPimConfig {
     /// closing the connections; one given is taken as it is, no request
     /// sent.
     async fn session_open(&self, io: Io<V>, secret: Option<SecretString>) -> Result<WebdavSession> {
-        let mut session = CARDDAV.session(&self.root, &self.auth, secret)?;
+        let mut session = CARDDAV.session(&self.root, self.auth.header(secret)?)?;
         session.layer.alpn = self.alpn.clone();
         session.profile = self.profile;
 
@@ -596,17 +596,6 @@ async fn card<V: NetIo>(
     });
 
     Ok(read.await?)
-}
-
-/// The card `id` of `addressbook`, holding the bytes of its vCard.
-fn item(addressbook: &str, id: String, etag: Option<String>, vcard: Vec<u8>) -> PimItem {
-    PimItem {
-        id,
-        collection: addressbook.to_string(),
-        etag,
-        contents: Some(vcard),
-        summary: None,
-    }
 }
 
 #[cfg(test)]

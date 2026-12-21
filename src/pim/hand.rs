@@ -151,10 +151,11 @@ pub(crate) fn response(status: &str, headers: &str, body: &str) -> Vec<u8> {
     format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {len}\r\n\r\n{body}").into_bytes()
 }
 
-/// A 207 of the given `response` elements.
+/// A 207 of the given `response` elements, the prefix `c` that of CardDAV,
+/// `l` that of CalDAV and `a` that of the colour of a calendar.
 pub(crate) fn multistatus(responses: &str) -> Vec<u8> {
     let body = format!(
-        r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">{responses}</d:multistatus>"#
+        r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav" xmlns:l="urn:ietf:params:xml:ns:caldav" xmlns:a="http://apple.com/ns/ical/">{responses}</d:multistatus>"#
     );
     response("207 Multi-Status", "", &body)
 }

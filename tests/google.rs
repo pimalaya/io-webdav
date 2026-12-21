@@ -292,6 +292,29 @@ fn pim_carddav() {
     );
 }
 
+/// The CalDAV binding of io-pim, inside the primary calendar of the service
+/// account itself: events alone, Google keeping no to-do over CalDAV.
+///
+/// What it answers a `UID` added twice is not asserted.
+#[cfg(feature = "pim")]
+#[test]
+#[ignore = "requires GOOGLE_ACCESS_TOKEN or a service account key, and --ignored"]
+fn pim_caldav() {
+    let calendar_id = env::var("GOOGLE_CALENDAR_ID").unwrap_or("events".into());
+    let checks = PimChecks {
+        duplicate: false,
+        if_match: true,
+        missing: false,
+    };
+    pim::caldav::caldav(
+        "https://apidata.googleusercontent.com/caldav/v2/",
+        WebdavPimAuth::Bearer,
+        &token(None, &CALDAV_SCOPES),
+        Some(&calendar_id),
+        checks,
+    );
+}
+
 /// The session itself discovers the CardDAV home set from
 /// `.well-known/carddav`: Google answers the authenticated PROPFIND with a
 /// 301 on its own origin, which the session follows with the credential,

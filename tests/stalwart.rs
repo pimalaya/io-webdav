@@ -97,3 +97,17 @@ fn pim_carddav() {
     pim::carddav(&server, auth, "P!malaya-test-2026", None, checks);
     pim::carddav_refused(&server, username);
 }
+
+/// Every capability of the CalDAV binding of io-pim.
+#[cfg(feature = "pim")]
+#[test]
+#[ignore = "requires a running Stalwart instance on localhost:8080 and --ignored"]
+fn pim_caldav() {
+    let server = caldav_url();
+    let username = "test@pimalaya.org";
+    let auth = WebdavPimAuth::Basic {
+        username: username.into(),
+    };
+    pim::caldav::caldav(&server, auth, "P!malaya-test-2026", None, PIM_CHECKS);
+    pim::caldav::caldav_refused(&server, username);
+}

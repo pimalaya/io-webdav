@@ -78,3 +78,16 @@ fn pim_carddav() {
     pim::carddav(&base_url(), auth, "test", None, PIM_CHECKS);
     pim::carddav_refused(&base_url(), "test");
 }
+
+/// Every capability of the CalDAV binding of io-pim.
+#[cfg(feature = "pim")]
+#[test]
+#[ignore = "requires a running Radicale instance on localhost:5232 and --ignored"]
+fn pim_caldav() {
+    let _alone = alone();
+    let auth = WebdavPimAuth::Basic {
+        username: "test".into(),
+    };
+    pim::caldav::caldav(&base_url(), auth, "test", None, PIM_CHECKS);
+    pim::caldav::caldav_refused(&base_url(), "test");
+}

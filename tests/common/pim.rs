@@ -2,7 +2,8 @@
 //!
 //! The capabilities of [`CarddavPimConfig`] run as an application runs them:
 //! through io-pim's run and an endpoint, on a catalogue over io-net-std,
-//! io-env-std, io-process-std and io-random-std.
+//! io-env-std, io-process-std and io-random-std. Those of CalDAV are in
+//! [`caldav`].
 //!
 //! [`carddav`] works in an address book it creates and deletes, or in one of
 //! the account for a provider refusing to create any:
@@ -18,6 +19,8 @@
 //!
 //! What a run creates is torn down on the failing path too, see
 //! [`with_cleanup`].
+
+pub mod caldav;
 
 use std::collections::BTreeSet;
 
@@ -60,7 +63,7 @@ app! {
 /// skipping one.
 #[derive(Clone, Copy, Debug)]
 pub struct PimChecks {
-    /// Expect a second card carrying the `UID` of another to be refused.
+    /// Expect a second item carrying the `UID` of another to be refused.
     pub duplicate: bool,
     /// Expect an update naming a stale version to be refused.
     pub if_match: bool,

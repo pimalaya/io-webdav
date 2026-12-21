@@ -1354,14 +1354,14 @@ impl CarddavCardsBody<'_> {
     }
 }
 
-/// Builds a minimal single-event iCalendar object (CRLF line endings, as
-/// required by RFC 5545 §3.1).
 /// The hrefs of the members `delta` reports changed.
 fn changed_hrefs(delta: &WebdavSyncDelta) -> BTreeSet<&str> {
     delta.changed.iter().map(|c| c.href.as_str()).collect()
 }
 
-fn build_ics(uid: &str, summary: &str) -> String {
+/// Builds a minimal single-event iCalendar object (CRLF line endings, as
+/// required by RFC 5545 §3.1).
+pub fn build_ics(uid: &str, summary: &str) -> String {
     [
         "BEGIN:VCALENDAR",
         "VERSION:2.0",

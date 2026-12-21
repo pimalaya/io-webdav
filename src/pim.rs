@@ -1,7 +1,8 @@
 //! # PIM
 //!
-//! WebDAV as a backend of io-pim's contract: [`carddav`] serves the
-//! contact capabilities on the [`WebdavSession`] its caller lends.
+//! WebDAV as a backend of io-pim's contract, on the [`WebdavSession`] its
+//! caller lends: [`carddav`] serves the contact capabilities, [`caldav`]
+//! the calendar ones.
 //!
 //! This module holds what a binding is configured with, whatever its
 //! service: where its collections are ([`WebdavPimRoot`]) and how its
@@ -9,6 +10,7 @@
 //! share: the opening of the session, the probe of the well-known URI, the
 //! codes of the failures and the cut of a page.
 
+pub mod caldav;
 pub mod carddav;
 #[cfg(test)]
 mod hand;
@@ -117,15 +119,13 @@ pub(crate) struct WebdavPimService {
 }
 
 impl WebdavPimService {
-    /// The session of `root`, its requests authenticated by `auth` with
-    /// `secret`; nothing sent, and no home set known.
+    /// The session of `root`, every request carrying the header
+    /// `http_auth`; nothing sent, and no home set known.
     pub(crate) fn session(
         &self,
         root: &WebdavPimRoot,
-        auth: &WebdavPimAuth,
-        secret: Option<SecretString>,
+        http_auth: Option<SecretString>,
     ) -> Result<WebdavSession> {
-        let http_auth = auth.header(secret)?;
         let base_url = match root {
             WebdavPimRoot::Server(server) => self.server_parse(server)?,
             WebdavPimRoot::Home(home) => home.clone(),
@@ -294,10 +294,7 @@ impl WebdavPimService {
         }
 
         if skip == 0 && truncated {
-            let item = self.item;
-            let text =
-                format!("The server truncated the listing: more {item}s exist than it returned");
-            errors.push((None, PimError::new(PimErrorCode::Backend, text)));
+            errors.push(self.truncated());
         }
 
         PimItems {
@@ -308,15 +305,26 @@ impl WebdavPimService {
         }
     }
 
+    /// The error of a listing the server truncated, naming no item.
+    fn truncated(&self) -> (Option<String>, PimError) {
+        let item = self.item;
+        let text = format!("The server truncated the listing: more {item}s exist than it returned");
+        (None, PimError::new(PimErrorCode::Backend, text))
+    }
+
     /// The error of an item listed without its data, coded by the first of
-    /// its statuses naming a code, each refused property a source.
+    /// its statuses naming a code but a 401, the credential having listed
+    /// it, each refused property a source.
     fn unreadable(&self, entry: WebdavUnreadableEntry) -> (Option<String>, PimError) {
         let failures = entry.failures.iter();
         let mut statuses = entry
             .status
             .into_iter()
             .chain(failures.clone().map(|failure| failure.status));
-        let code = statuses.find_map(|status| self.code(status, ""));
+        let code = statuses.find_map(|status| match status {
+            401 => None,
+            status => self.code(status, ""),
+        });
 
         let item = self.item;
         let text = match entry.status {
@@ -328,6 +336,17 @@ impl WebdavPimService {
         let mut err = PimError::new(code.unwrap_or(self.unreadable), text);
         err.sources = failures.map(ToString::to_string).collect();
         (Some(entry.id), err)
+    }
+}
+
+/// The item `id` of `collection`, holding its bytes.
+fn item(collection: &str, id: String, etag: Option<String>, contents: Vec<u8>) -> PimItem {
+    PimItem {
+        id,
+        collection: collection.to_string(),
+        etag,
+        contents: Some(contents),
+        summary: None,
     }
 }
 
@@ -678,6 +697,12 @@ mod tests {
                 vec![failure(404), failure(403)],
                 "permission-denied",
                 "The server refused the thing data",
+            ),
+            (
+                Some(401),
+                vec![],
+                "event-unreadable",
+                "The server refused the thing with status 401",
             ),
             (
                 None,

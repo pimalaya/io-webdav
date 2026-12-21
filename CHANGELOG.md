@@ -27,6 +27,7 @@ All notable changes to this project are documented in this file. The format is b
 ### Added
 
 - Added the `pim` feature (io-pim and io-random, not on by default), CardDAV as a backend of io-pim: `pim::carddav::CarddavPimConfig` lists, creates, updates and deletes address books, and lists, reads, adds, updates and deletes cards, on the `WebdavSession` its caller lends. It opens that session from a server, whose home set it discovers (`WebdavPimRoot::Server`), or from the home set itself (`WebdavPimRoot::Home`), authenticated as `WebdavPimAuth` says. `carddav_addressbook_id_check`, `carddav_addressbook_name_check` and `carddav_card_id_check` refuse before connecting an id that names no resource.
+- Added CalDAV as a backend of io-pim to the `pim` feature: `pim::caldav::CaldavPimConfig`, opened as CardDAV's is, lists, creates, updates and deletes calendars, and lists (by component kind, by window of time or page by page), reads, adds, updates and deletes the items they hold. `caldav_calendar_id_check`, `caldav_calendar_new_id_check` and `caldav_event_id_check` refuse before connecting an id that names no resource.
 - Added `WebdavClientError::http_send_error`, the `HttpSendError` an exchange failed with, found through the source chain: a caller tells a network failure from a refusal whatever the method.
 
 ### Fixed

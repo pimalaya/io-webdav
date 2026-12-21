@@ -294,7 +294,7 @@ impl WebdavSession {
     }
 
     /// The path of the cached calendar home set.
-    fn calendar_home(&self) -> Result<String, WebdavClientError> {
+    pub(crate) fn calendar_home(&self) -> Result<String, WebdavClientError> {
         let home = self.calendar_home_set.as_ref();
         let home = home.ok_or(WebdavClientError::MissingCalendarHomeSet)?;
         Ok(home.path().to_string())
@@ -309,7 +309,7 @@ impl WebdavSession {
 
     /// The path of the calendar `calendar_id`, its id checked, with its
     /// trailing slash (RFC 4918 §5.2).
-    fn calendar_path(&self, calendar_id: &str) -> Result<String, WebdavClientError> {
+    pub(crate) fn calendar_path(&self, calendar_id: &str) -> Result<String, WebdavClientError> {
         let home = self.calendar_home()?;
         check_collection_id(calendar_id)?;
         Ok(collection_path(&home, calendar_id))
@@ -328,7 +328,7 @@ impl WebdavSession {
 
     /// Caches the reports each of `calendars` advertises in
     /// [`Self::calendar_reports`].
-    fn cache_calendar_reports(&mut self, calendars: &BTreeSet<CaldavCalendar>) {
+    pub(crate) fn cache_calendar_reports(&mut self, calendars: &BTreeSet<CaldavCalendar>) {
         let reports = calendars
             .iter()
             .map(|calendar| (calendar.id.clone(), calendar.supported_reports.clone()));
@@ -382,7 +382,7 @@ impl WebdavSession {
 
     /// Discovers the calendar home set unless cached, the principal first,
     /// then caches it.
-    async fn calendar_home_discover<V: NetIo>(
+    pub(crate) async fn calendar_home_discover<V: NetIo>(
         &mut self,
         io: Io<V>,
     ) -> Result<Url, WebdavClientError> {
@@ -1084,7 +1084,7 @@ fn url_log(url: &Option<Url>) -> Option<HttpUrlLog<'_>> {
 }
 
 /// Checks each resource id of `ids`.
-fn check_resource_ids(ids: &[&str]) -> Result<(), WebdavClientError> {
+pub(crate) fn check_resource_ids(ids: &[&str]) -> Result<(), WebdavClientError> {
     ids.iter().try_for_each(|id| check_resource_id(id))?;
     Ok(())
 }

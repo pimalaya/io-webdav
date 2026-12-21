@@ -65,9 +65,9 @@
 //! io-free, io-net, io-http's `client` feature and secrecy. `server` adds the
 //! `server` module: request body and header parsers plus multistatus and
 //! error body writers, for a server that owns its HTTP stack. `pim` adds the
-//! `pim` module, CardDAV bound to io-pim's contract, with io-pim and
-//! io-random. The crate picks no TLS provider: the application's net module
-//! does.
+//! `pim` module, CalDAV and CardDAV bound to io-pim's contract, with io-pim
+//! and io-random. The crate picks no TLS provider: the application's net
+//! module does.
 //!
 //! ## Layout: one folder per RFC
 //!
@@ -98,7 +98,8 @@
 //! and `WebdavRunAsync` commands, the `WebdavSession` they are lent and their
 //! error in `client::error`. The optional `server` module (`server` feature)
 //! is the server side, without a session. The optional `pim` module (`pim`
-//! feature) serves io-pim's contact capabilities on that session.
+//! feature) serves io-pim's calendar and contact capabilities on that
+//! session.
 //!
 //! ## The coroutines
 //!
