@@ -25,10 +25,10 @@ A failure SHALL be coded and worded as that of the CardDAV binding, `event-inval
 - a colour refused or ignored by an update SHALL be ``Write the colour of calendar `<id>`, nothing else written``, its code kept;
 - an item the server does not hold (404 or 410, and 400 for a read) SHALL keep its refusal, coded `event-not-found`; another failed read SHALL be ``Read item `<id>` from calendar `<id>` ``, its code kept;
 - a name the calendar holds already (412 to an add) SHALL be ``Calendar `<id>` already holds `<name>`; update that item instead``, coded `item-duplicate`;
-- an item refused as invalid SHALL be `The server rejected the iCalendar as invalid`;
-- a 401 to an account sending no credential SHALL be, outermost, ``CalDAV server answered 401: it asks for credentials, and the account configures no `auth` ``.
+- a PUT refused with a 400 or a 403 naming the iCalendar or a precondition on it SHALL be `The server rejected the iCalendar as invalid`, its code kept;
+- a 401 to an account sending no credential SHALL be, outermost, ``CalDAV server answered 401: it asks for credentials, and the account configures no `auth` ``, its code kept.
 
-`CaldavPimConfig::error` SHALL give the same for a command the caller ran itself on the session. An id that `check_collection_id` or `check_resource_id` refuses SHALL be refused before any request: ``Calendar `<id>` not found``, ``Item `<id>` not found`` and, for a calendar to create, ``Calendar id `<id>` names no CalDAV collection`` (`backend`). The checks SHALL be public: `caldav_calendar_id_check`, `caldav_event_id_check` and `caldav_calendar_new_id_check`.
+`CaldavPimConfig::error` SHALL give the same for a command the caller ran itself on the session, `CaldavPimConfig::error_code` its code without taking the error, and `CaldavPimConfig::unreadable_error` the id and the error of an item a multistatus lists without its data, as `event_list` gives them. An id that `check_collection_id` or `check_resource_id` refuses SHALL be refused before any request: ``Calendar `<id>` not found``, ``Item `<id>` not found`` and, for a calendar to create, ``Calendar id `<id>` names no CalDAV collection`` (`backend`). The checks SHALL be public: `caldav_calendar_id_check`, `caldav_event_id_check` and `caldav_calendar_new_id_check`.
 
 #### Scenario: A server making no calendar
 - GIVEN a server answering 405 to every MKCALENDAR, whose home set does not list `w`

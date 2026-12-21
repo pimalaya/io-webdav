@@ -211,50 +211,63 @@ impl WebdavPimService {
         Some(root)
     }
 
-    /// `err` under its code: a duplicate `UID`, else what its refusal
-    /// names, else `backend`.
+    /// `err` under its code.
     pub(crate) fn failed(&self, err: WebdavClientError) -> PimError {
-        let code = match err.is_duplicate_uid() {
-            true => Some(PimErrorCode::ItemDuplicate),
-            false => refused(&err).and_then(|(status, body)| self.code(status, body)),
-        };
+        PimError::originated(self.error_code(&err), err)
+    }
 
-        PimError::originated(code.unwrap_or(PimErrorCode::Backend), err)
+    /// The code of `err`: a duplicate `UID`, else what its refusal names,
+    /// else `backend`.
+    pub(crate) fn error_code(&self, err: &WebdavClientError) -> PimErrorCode {
+        if err.is_duplicate_uid() {
+            return PimErrorCode::ItemDuplicate;
+        }
+
+        let code = refused(err).and_then(|(status, body)| self.code(status, body));
+        code.unwrap_or(PimErrorCode::Backend)
     }
 
     /// The code of a refusal of `status` answered with `body`, none when
     /// it names nothing of the contract.
     ///
     /// A 403 naming a precondition is one the request failed, no matter of
-    /// rights.
+    /// rights. A body naming the quota wins over any status, a 401 included.
     fn code(&self, status: u16, body: &str) -> Option<PimErrorCode> {
         match status {
-            401 => Some(PimErrorCode::Secret),
             _ if body.contains("quota-not-exceeded") => Some(PimErrorCode::QuotaExceeded),
+            401 => Some(PimErrorCode::Secret),
             507 => Some(PimErrorCode::QuotaExceeded),
             429 => Some(PimErrorCode::RateLimited),
             403 if body.contains("need-privileges") => Some(PimErrorCode::PermissionDenied),
-            400 | 403 if self.refuses_contents(body) => Some(self.invalid),
+            _ if self.refuses_contents(status, body) => Some(self.invalid),
             403 if !names_precondition(body) => Some(PimErrorCode::PermissionDenied),
             412 => Some(PimErrorCode::PreconditionFailed),
             _ => None,
         }
     }
 
-    /// Whether the body of a refusal names the contents written.
-    fn refuses_contents(&self, body: &str) -> bool {
+    /// Whether a refusal of `status` answered with `body` is one of the
+    /// contents written: a 400 or a 403 naming them.
+    fn refuses_contents(&self, status: u16, body: &str) -> bool {
         let body = body.to_ascii_lowercase();
-        self.refusals.iter().any(|name| body.contains(name))
+        matches!(status, 400 | 403) && self.refusals.iter().any(|name| body.contains(name))
+    }
+
+    /// Whether `err` refuses the contents written, whatever its code: a
+    /// body may name the quota too.
+    pub(crate) fn is_invalid(&self, err: &WebdavClientError) -> bool {
+        refused(err).is_some_and(|(status, body)| self.refuses_contents(status, body))
     }
 
     /// `err` under a text saying that the account sends no credential,
-    /// when the server asks one (401) and `auth` gives none; `err` as it
-    /// is otherwise.
+    /// when the server asks one (401) and `auth` gives none, its code
+    /// kept; `err` as it is otherwise.
     pub(crate) fn explained(&self, auth: &WebdavPimAuth, err: PimError) -> PimError {
-        if !matches!(
-            (err.code, auth),
-            (PimErrorCode::Secret, WebdavPimAuth::None)
-        ) {
+        let origin = err.origin.as_ref();
+        let origin = origin.and_then(|origin| origin.downcast_ref::<WebdavClientError>());
+        let asked = matches!(origin.and_then(refused), Some((401, _)));
+
+        if !asked || *auth != WebdavPimAuth::None {
             return err;
         }
 
@@ -262,7 +275,8 @@ impl WebdavPimService {
         let text = format!(
             "{name} server answered 401: it asks for credentials, and the account configures no `auth`"
         );
-        err.wrap(PimErrorCode::Secret, text)
+        let code = err.code;
+        err.wrap(code, text)
     }
 
     /// The page of `listed` past `skip`, `take` items at most, every one
@@ -315,7 +329,7 @@ impl WebdavPimService {
     /// The error of an item listed without its data, coded by the first of
     /// its statuses naming a code but a 401, the credential having listed
     /// it, each refused property a source.
-    fn unreadable(&self, entry: WebdavUnreadableEntry) -> (Option<String>, PimError) {
+    pub(crate) fn unreadable(&self, entry: WebdavUnreadableEntry) -> (Option<String>, PimError) {
         let failures = entry.failures.iter();
         let mut statuses = entry
             .status
@@ -573,6 +587,29 @@ mod tests {
         );
     }
 
+    /// Neither the user info nor the path nor the query of the target is
+    /// told, any of them holding a secret.
+    #[test]
+    fn a_probe_moving_to_another_origin_is_told_by_origin_alone() {
+        let server = url("https://dav.example.org/");
+
+        let same = url("https://DAV.example.org:443/dav/");
+        let root = SERVICE.probed_root(&server, Some(same.clone()), warn);
+        assert_eq!(root, Some(same));
+        assert!(warned().is_empty());
+
+        let moved = url("https://alice:secret@other.example/dav/?token=x");
+        let root = SERVICE.probed_root(&server, Some(moved.clone()), warn);
+        assert_eq!(root, Some(moved));
+        assert_eq!(
+            warned(),
+            [
+                "the .well-known/xdav probe moved the DAV root from https://dav.example.org to \
+                 https://other.example, which now receives the credential"
+            ]
+        );
+    }
+
     #[test]
     fn a_refusal_is_coded_from_its_status_and_the_precondition_it_names() {
         let quota = "<d:error><d:quota-not-exceeded/></d:error>";
@@ -583,6 +620,7 @@ mod tests {
             (401, "", "secret"),
             (403, quota, "quota-exceeded"),
             (507, "", "quota-exceeded"),
+            (401, quota, "quota-exceeded"),
             (429, "", "rate-limited"),
             (403, rights, "permission-denied"),
             (403, "Forbidden", "permission-denied"),
@@ -634,6 +672,11 @@ mod tests {
         let err = SERVICE.explained(&WebdavPimAuth::None, SERVICE.failed(refusal(403, "")));
         assert_eq!(err.code.name(), "permission-denied");
         assert!(err.sources.is_empty());
+
+        let quota = SERVICE.failed(refusal(401, "<d:quota-not-exceeded/>"));
+        let err = SERVICE.explained(&WebdavPimAuth::None, quota);
+        assert_eq!(err.code.name(), "quota-exceeded");
+        assert!(err.text.starts_with("XDAV server answered 401"));
     }
 
     #[test]

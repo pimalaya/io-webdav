@@ -21,4 +21,5 @@ Calendula moves onto io-pim's endpoints (its cairn, changes/on-endpoints), CalDA
 - **A window without a kind lists everything.** A `time-range` belongs to a component (RFC 4791 section 9.9), and Calendula sends none then. The caller compares what it can read; an unreadable item cannot be left out.
 - **`Other` is told here.** No filter names it, and Calendula never asks it of a server.
 - **A missing calendar stays uncoded** on a listing, an add and a deletion, as in Calendula.
+- **A quota wins over a 401.** Both applications read `quota-not-exceeded` in a body before the status.
 - **A 401 in a row of a listing gives no code,** in both applications: the shared part coded it `secret`, which the CardDAV binding now no longer does either.

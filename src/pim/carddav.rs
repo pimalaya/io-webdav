@@ -57,7 +57,7 @@ use crate::{
         WebdavPimAuth, WebdavPimListed, WebdavPimRoot, WebdavPimService, asks_listing, is_missing,
         item, lacks_collection, uuid_v4,
     },
-    rfc4918::{check_collection_id, check_resource_id},
+    rfc4918::{check_collection_id, check_resource_id, typed::WebdavUnreadableEntry},
     rfc6352::{
         addressbook::{
             CarddavAddressbook, CarddavAddressbookPatch, create::carddav_addressbook_create,
@@ -120,6 +120,24 @@ impl CarddavPimConfig {
         CARDDAV.explained(&self.auth, CARDDAV.failed(err))
     }
 
+    /// The code [`error`](Self::error) gives `err`, read without taking
+    /// it: `card-invalid` when the server refuses the contents of a card
+    /// and not the request.
+    pub fn error_code(err: &WebdavClientError) -> PimErrorCode {
+        CARDDAV.error_code(err)
+    }
+
+    /// The id and the error of a card a multistatus the caller asked
+    /// itself lists without its data, as a listing of the capabilities
+    /// gives them.
+    ///
+    /// The code is that of the status of the card, else of the first
+    /// property refused naming one, else `card-unreadable`; each property
+    /// refused is a source.
+    pub fn unreadable_error(entry: WebdavUnreadableEntry) -> (Option<String>, PimError) {
+        CARDDAV.unreadable(entry)
+    }
+
     /// The failure of a request on the address book `id`, not found when
     /// the server holds no such collection.
     fn addressbook_error(&self, id: &str, err: WebdavClientError) -> PimError {
@@ -170,16 +188,17 @@ impl CarddavPimConfig {
     }
 
     /// The failure of a `PUT`, a refused vCard said so over the answer of
-    /// the server.
+    /// the server, its code kept.
     fn write_error(&self, err: WebdavClientError) -> PimError {
+        let invalid = CARDDAV.is_invalid(&err);
         let err = self.error(err);
 
-        match err.code {
-            PimErrorCode::CardInvalid => {
-                let text = "The server rejected the vCard as invalid";
-                err.wrap(PimErrorCode::CardInvalid, text)
+        match invalid {
+            true => {
+                let code = err.code;
+                err.wrap(code, "The server rejected the vCard as invalid")
             }
-            _ => err,
+            false => err,
         }
     }
 
@@ -607,7 +626,10 @@ mod tests {
     };
     use url::Url;
 
-    use crate::pim::{carddav::*, hand::*};
+    use crate::{
+        pim::{carddav::*, hand::*},
+        rfc4918::{WebdavPropFailure, send::WebdavSendError},
+    };
 
     const VCARD: &[u8] = b"BEGIN:VCARD\r\nVERSION:4.0\r\nUID:c1\r\nFN:Jane\r\nEND:VCARD\r\n";
 
@@ -771,6 +793,27 @@ mod tests {
         assert_eq!(ran.ok().base_url.as_str(), "https://dav.x.org/dav/");
     }
 
+    /// The probe moves where the credential goes: a server naming its path
+    /// is taken at its word, and a plain port answers no TLS.
+    #[test]
+    fn a_bare_http_origin_or_a_server_naming_a_path_is_not_probed() {
+        let servers = [
+            ("http://dav.x/", "PROPFIND /"),
+            ("https://dav.x/dav/", "PROPFIND /dav/"),
+            ("dav.x/dav", "PROPFIND /dav"),
+        ];
+
+        for (name, first) in servers {
+            let config = server(name);
+            let ran = hand(&[principal(), home_set()], open(&config));
+            assert_eq!(ran.lines(), [first, "PROPFIND /p/alice/"]);
+            assert_eq!(ran.header(0, "host"), Some("dav.x"));
+            assert!(ran.header(0, "authorization").is_some());
+            assert!(warned().is_empty());
+            ran.ok();
+        }
+    }
+
     /// The session is never given, the warning is.
     #[test]
     fn a_redirect_ignored_is_told_though_the_discovery_fails() {
@@ -874,6 +917,8 @@ mod tests {
 
         let params = PimCollectionCreateParams {
             id: Some("w"),
+            description: Some("Colleagues"),
+            color: Some("#ff0000"),
             ..CREATE
         };
         let ran = hand(
@@ -881,7 +926,9 @@ mod tests {
             config.addressbook_create(IO, &mut session, &params),
         );
         assert_eq!(ran.lines(), ["MKCOL /books/w/"]);
-        assert!(ran.requests[0].contains("Work"));
+        for value in ["Work", "Colleagues", "#ff0000"] {
+            assert!(ran.requests[0].contains(value), "{value}");
+        }
         assert_eq!(ran.ok().id, "w");
     }
 
@@ -904,6 +951,47 @@ mod tests {
         }
     }
 
+    /// The listing names a collection by its decoded segment, one that
+    /// would not encode back kept as served.
+    #[test]
+    fn an_address_book_created_twice_is_a_duplicate_however_it_is_served() {
+        for (name, segment) in [("My Book", "My%20Book"), ("a%2Fb", "a%2Fb")] {
+            let (config, mut session) = home();
+            let params = PimCollectionCreateParams { name, ..CREATE };
+            let responses = [
+                response("405 Method Not Allowed", "", ""),
+                multistatus(&book(segment, "")),
+            ];
+            let create = config.addressbook_create(IO, &mut session, &params);
+            let ran = hand(&responses, create);
+            assert_eq!(ran.lines()[0], format!("MKCOL /books/{segment}/"));
+
+            let err = ran.err();
+            assert_eq!(err.code.name(), "addressbook-duplicate");
+            assert!(err.text.contains(&format!("`{name}`")), "{}", err.text);
+            assert!(err.sources[0].contains("405"), "{:?}", err.sources);
+        }
+    }
+
+    #[test]
+    fn a_creation_refused_whose_listing_fails_stays_the_refusal() {
+        for (status, code) in [
+            ("403 Forbidden", "permission-denied"),
+            ("405 Method Not Allowed", "backend"),
+        ] {
+            let (config, mut session) = home();
+            let failed = response("500 Internal Server Error", "", "");
+            let create = config.addressbook_create(IO, &mut session, &CREATE);
+            let ran = hand(&[response(status, "", ""), failed], create);
+            assert_eq!(ran.lines(), ["MKCOL /books/Work/", "PROPFIND /books/"]);
+
+            let err = ran.err();
+            assert_eq!(err.code.name(), code);
+            assert!(err.text.contains(&status[..3]), "{}", err.text);
+            assert!(err.sources.is_empty());
+        }
+    }
+
     #[test]
     fn a_creation_refused_otherwise_stays_the_refusal() {
         let (config, mut session) = home();
@@ -916,10 +1004,16 @@ mod tests {
         assert_eq!(err.code.name(), "permission-denied");
         assert!(err.sources.is_empty());
 
-        let (config, mut session) = home();
-        let responses = [response("507 Insufficient Storage", "", "")];
-        let create = config.addressbook_create(IO, &mut session, &CREATE);
-        assert_eq!(hand(&responses, create).err().code.name(), "quota-exceeded");
+        for (status, code) in [
+            ("507 Insufficient Storage", "quota-exceeded"),
+            ("409 Conflict", "backend"),
+            ("500 Internal Server Error", "backend"),
+        ] {
+            let (config, mut session) = home();
+            let create = config.addressbook_create(IO, &mut session, &CREATE);
+            let err = hand(&[response(status, "", "")], create).err();
+            assert_eq!(err.code.name(), code, "{status}");
+        }
     }
 
     #[test]
@@ -970,6 +1064,11 @@ mod tests {
             assert_eq!(err.text, "Addressbook `a` not found");
             assert_eq!(err.sources.len(), 1);
         }
+
+        let forbidden = [response("403 Forbidden", "", "")];
+        let deleted = config.addressbook_delete(IO, session, &delete);
+        let err = hand(&forbidden, deleted).err();
+        assert_eq!(err.code.name(), "permission-denied");
     }
 
     /// The page is cut over the cards read, the unreadable one named with
@@ -1021,22 +1120,25 @@ mod tests {
 
     #[test]
     fn a_missing_card_is_not_found() {
-        let gone = [response("410 Gone", "", "")];
         let (config, mut session) = home();
         let delete = PimItemDeleteParams {
             collection: "a",
             id: "c.vcf",
             if_match: None,
         };
-        let errors = [
-            hand(&gone, config.card_get(IO, &mut session, &GET)).err(),
-            hand(&gone, config.card_delete(IO, &mut session, &delete)).err(),
-        ];
 
-        for err in errors {
-            assert_eq!(err.code.name(), "card-not-found");
-            assert_eq!(err.text, "Card `c.vcf` not found in address book `a`");
-            assert_eq!(err.sources.len(), 1);
+        for status in ["404 Not Found", "410 Gone"] {
+            let gone = [response(status, "", "")];
+            let errors = [
+                hand(&gone, config.card_get(IO, &mut session, &GET)).err(),
+                hand(&gone, config.card_delete(IO, &mut session, &delete)).err(),
+            ];
+
+            for err in errors {
+                assert_eq!(err.code.name(), "card-not-found");
+                assert_eq!(err.text, "Card `c.vcf` not found in address book `a`");
+                assert_eq!(err.sources.len(), 1);
+            }
         }
     }
 
@@ -1068,24 +1170,43 @@ mod tests {
         let (config, mut session) = home();
         let session = &mut session;
 
-        let duplicate = [response("409 Conflict", "", &error("no-uid-conflict"))];
-        let err = hand(&duplicate, config.card_add(IO, session, &ADD)).err();
-        assert_eq!(err.code.name(), "item-duplicate");
-        assert!(err.sources.is_empty());
+        for status in ["403 Forbidden", "409 Conflict"] {
+            let duplicate = [response(status, "", &error("no-uid-conflict"))];
+            let err = hand(&duplicate, config.card_add(IO, session, &ADD)).err();
+            assert_eq!(err.code.name(), "item-duplicate");
+            assert!(err.sources.is_empty());
+        }
 
-        let invalid = [response("403 Forbidden", "", &error("valid-address-data"))];
-        let errors = [
-            hand(&invalid, config.card_add(IO, session, &ADD)).err(),
-            hand(
-                &invalid,
-                config.card_update(IO, session, &update(Some("e"))),
-            )
-            .err(),
+        let quota = "<d:error><d:quota-not-exceeded/>vCard too large</d:error>";
+        let refusals = [
+            ("403 Forbidden", error("valid-address-data"), "card-invalid"),
+            (
+                "403 Forbidden",
+                error("supported-address-data"),
+                "card-invalid",
+            ),
+            ("403 Forbidden", "VCARD parse error".into(), "card-invalid"),
+            (
+                "400 Bad Request",
+                "null vcard or UID missing from vcard".into(),
+                "card-invalid",
+            ),
+            ("403 Forbidden", quota.into(), "quota-exceeded"),
         ];
-        for err in errors {
-            assert_eq!(err.code.name(), "card-invalid");
-            assert_eq!(err.text, "The server rejected the vCard as invalid");
-            assert_eq!(err.sources.len(), 1);
+        let params = update(Some("e"));
+
+        for (status, body, code) in refusals {
+            let refused = [response(status, "", &body)];
+            let errors = [
+                hand(&refused, config.card_add(IO, session, &ADD)).err(),
+                hand(&refused, config.card_update(IO, session, &params)).err(),
+            ];
+            for err in errors {
+                assert_eq!(err.code.name(), code, "{status} {body}");
+                assert_eq!(err.text, "The server rejected the vCard as invalid");
+                assert_eq!(err.sources.len(), 1);
+                assert!(err.sources[0].contains(&status[..3]));
+            }
         }
     }
 
@@ -1098,7 +1219,9 @@ mod tests {
         let write = config.card_update(IO, &mut session, &params);
         let ran = hand(&[read, written], write);
         assert_eq!(ran.lines(), ["GET /books/a/c.vcf", "PUT /books/a/c.vcf"]);
+        assert_eq!(ran.header(0, "if-match"), None);
         assert_eq!(ran.header(1, "if-match"), Some("\"e1\""));
+        assert!(ran.requests[1].ends_with(str::from_utf8(VCARD).unwrap()));
         assert_eq!(ran.ok().etag.as_deref(), Some("e2"));
     }
 
@@ -1233,6 +1356,67 @@ mod tests {
         );
         assert_eq!(err.sources.len(), 1);
         assert!(carddav_addressbook_name_check("Work").is_ok());
+    }
+
+    /// What a caller reads of the answers to its own commands.
+    #[test]
+    fn a_failure_is_coded_without_being_taken() {
+        let refusal = |status, body: &str| {
+            let body = body.to_string();
+            WebdavClientError::Send(WebdavSendError::HttpStatus { status, body })
+        };
+        let (config, _) = home();
+
+        for (status, body, code) in [
+            (403, "VCARD parse error", "card-invalid"),
+            (403, "", "permission-denied"),
+            (401, "", "secret"),
+            (404, "", "backend"),
+        ] {
+            let err = refusal(status, body);
+            let read = CarddavPimConfig::error_code(&err);
+            assert_eq!(read.name(), code, "{status} {body}");
+            assert_eq!(config.error(err).code.name(), code);
+        }
+    }
+
+    #[test]
+    fn a_card_a_multistatus_gives_no_data_for_is_an_error_naming_it() {
+        let entry = |status, failures| WebdavUnreadableEntry {
+            id: "1".into(),
+            href: "/a/1".into(),
+            status,
+            failures,
+        };
+        let failure = WebdavPropFailure {
+            property: "data".into(),
+            status: 403,
+        };
+        let rows = [
+            (
+                entry(Some(429), vec![]),
+                "rate-limited",
+                "The server refused the card with status 429",
+            ),
+            (
+                entry(None, vec![failure]),
+                "permission-denied",
+                "The server refused the card data",
+            ),
+            (
+                entry(None, vec![]),
+                "card-unreadable",
+                "The server sent the card without its data",
+            ),
+        ];
+
+        for (entry, code, text) in rows {
+            let sources = Vec::from_iter(entry.failures.iter().map(ToString::to_string));
+            let (id, err) = CarddavPimConfig::unreadable_error(entry);
+            assert_eq!(id.as_deref(), Some("1"));
+            assert_eq!((err.code.name(), err.text.as_str()), (code, text));
+            assert_eq!(err.sources, sources);
+        }
     }
 
     #[test]

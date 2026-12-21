@@ -18,7 +18,7 @@ With the `pim` feature, `pim::carddav::CarddavPimConfig` (where the address book
 - THEN it fails coded `unsupported` and no request is sent
 
 ### Requirement: The CardDAV session opens as its root says
-`session_open` SHALL build the `Authorization` header first (none, HTTP Basic or a bearer token, of the secret given in clear), then read the root. `WebdavPimRoot::Home` SHALL give a session whose home set is that URL, no request sent. `WebdavPimRoot::Server` SHALL be read as written when it names a scheme, `http` or `https`, any other refused, else as `https`; the principal then the address book home set SHALL be discovered from it. A server that is a bare `https` origin SHALL first be sent a GET of its `.well-known/carddav` with no credential: a redirect over `https` SHALL move the base URL, another SHALL be ignored, and a failed probe SHALL leave the origin. A failed discovery SHALL close the connections. The session SHALL carry the profile and the ALPN protocols configured, `session_keep` do nothing and `session_close` close its connections.
+`session_open` SHALL build the `Authorization` header first (none, HTTP Basic or a bearer token, of the secret given in clear), then read the root. `WebdavPimRoot::Home` SHALL give a session whose home set is that URL, no request sent. `WebdavPimRoot::Server` SHALL be read as written when it names a scheme, `http` or `https`, any other refused, else as `https`; the principal then the address book home set SHALL be discovered from it. A server that is a bare `https` origin, and no other (a path named, or `http`), SHALL first be sent a GET of its `.well-known/carddav` with no credential: a redirect over `https` SHALL move the base URL, another SHALL be ignored, and a failed probe SHALL leave the origin. A failed discovery SHALL close the connections. The session SHALL carry the profile and the ALPN protocols configured, `session_keep` do nothing and `session_close` close its connections.
 
 #### Scenario: A home
 - GIVEN a configuration naming its home set
@@ -39,16 +39,16 @@ With the `pim` feature, `pim::carddav::CarddavPimConfig` (where the address book
 - THEN `warn` is told of the redirect and the opening fails
 
 ### Requirement: The failures of the binding
-A failure SHALL read as the error of the client under the code of the contract, its text then its sources as `WebdavClientError` prints them, that error kept as its origin. The code SHALL be: `item-duplicate` for a duplicate `UID`; `secret` for a 401; `quota-exceeded` for a 507 or a body naming `quota-not-exceeded`; `rate-limited` for a 429; `permission-denied` for a 403 naming `need-privileges` or no precondition; `card-invalid` for a 400 or a 403 naming the vCard or a precondition on it; `precondition-failed` for a 412; else `backend`. Over it:
+A failure SHALL read as the error of the client under the code of the contract, its text then its sources as `WebdavClientError` prints them, that error kept as its origin. The code SHALL be: `item-duplicate` for a duplicate `UID`; `quota-exceeded` for a body naming `quota-not-exceeded`, whatever the status, or a 507; `secret` for a 401; `rate-limited` for a 429; `permission-denied` for a 403 naming `need-privileges` or no precondition; `card-invalid` for a 400 or a 403 naming the vCard or a precondition on it; `precondition-failed` for a 412; else `backend`. Over it:
 
 - a collection the server does not hold (404, 410, and the 409 naming no precondition of an add) SHALL be ``Addressbook `<id>` not found``, coded `addressbook-not-found`;
 - a card it does not hold, read or deleted, SHALL be ``Card `<id>` not found in address book `<id>` ``, coded `card-not-found`; the PUT of an update SHALL keep the refusal;
-- a creation refused with a 403 or a 405 SHALL read the home set, and be ``Cannot create address book `<id>`: it exists already``, coded `addressbook-duplicate`, when it lists the id;
+- a creation refused with a 403 or a 405 SHALL read the home set, and be ``Cannot create address book `<id>`: it exists already``, coded `addressbook-duplicate`, when it lists the id; a listing that fails SHALL leave the refusal;
 - the read an update gated on no version sends first SHALL be ``Cannot read the current version of card `<id>` ``;
-- a card refused as invalid SHALL be `The server rejected the vCard as invalid`;
-- a 401 to an account sending no credential SHALL be, outermost, ``CardDAV server answered 401: it asks for credentials, and the account configures no `auth` ``.
+- a PUT refused with a 400 or a 403 naming the vCard or a precondition on it SHALL be `The server rejected the vCard as invalid`, its code kept;
+- a 401 to an account sending no credential SHALL be, outermost, ``CardDAV server answered 401: it asks for credentials, and the account configures no `auth` ``, its code kept.
 
-`CarddavPimConfig::error` SHALL give the same for a command the caller ran itself on the session.
+`CarddavPimConfig::error` SHALL give the same for a command the caller ran itself on the session, `CarddavPimConfig::error_code` its code without taking the error, and `CarddavPimConfig::unreadable_error` the id and the error of a card a multistatus lists without its data, as `card_list` gives them.
 
 #### Scenario: A stale version
 - GIVEN a card changed since it was read

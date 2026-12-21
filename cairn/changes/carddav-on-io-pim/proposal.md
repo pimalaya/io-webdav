@@ -20,4 +20,5 @@ A feature `pim` and `pim::carddav::CarddavPimConfig`, which does what Cardamum 1
 - **Warnings are a function of the configuration.** The contract has no output for what a session opening meets. A list on the session loses them when the discovery fails next, or when the first call fails and the endpoint closes the session.
 - **The checks are public.** An endpoint opens its session before it calls a capability, where Cardamum refuses an id before it connects.
 - **Pages as Cardamum cuts them.** An unreadable card holds no place and is named with the first page, against io-pim's "A page counts places". Following it would change which cards each page prints. To settle with io-pim's spec.
+- **The code and the unreadable card are public.** The raw commands of an application print the same codes and the same errors of a listing as the capabilities; they read them here (`error_code`, `unreadable_error`) and hold no table of their own.
 - **Shared parts in `pim`,** for the CalDAV binding that follows.

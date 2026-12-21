@@ -79,7 +79,10 @@ use crate::{
             update::caldav_item_update,
         },
     },
-    rfc4918::{check_collection_id, check_resource_id, collection_path, send::WebdavSendError},
+    rfc4918::{
+        check_collection_id, check_resource_id, collection_path, send::WebdavSendError,
+        typed::WebdavUnreadableEntry,
+    },
 };
 
 /// What tells CalDAV from another service.
@@ -128,6 +131,24 @@ impl CaldavPimConfig {
         CALDAV.explained(&self.auth, CALDAV.failed(err))
     }
 
+    /// The code [`error`](Self::error) gives `err`, read without taking
+    /// it: `event-invalid` when the server refuses the contents of an item
+    /// and not the request.
+    pub fn error_code(err: &WebdavClientError) -> PimErrorCode {
+        CALDAV.error_code(err)
+    }
+
+    /// The id and the error of an item a multistatus the caller asked
+    /// itself lists without its data, as a listing of the capabilities
+    /// gives them.
+    ///
+    /// The code is that of the status of the item, else of the first
+    /// property refused naming one, else `event-unreadable`; each property
+    /// refused is a source.
+    pub fn unreadable_error(entry: WebdavUnreadableEntry) -> (Option<String>, PimError) {
+        CALDAV.unreadable(entry)
+    }
+
     /// The failure of a request on an item, coded not found when the server
     /// holds no such item, in the words of the server.
     fn event_error(&self, err: WebdavClientError) -> PimError {
@@ -160,9 +181,7 @@ impl CaldavPimConfig {
     /// The failure of a `PUT`, a refused iCalendar said so over the answer
     /// of the server.
     fn write_error(&self, err: WebdavClientError) -> PimError {
-        let invalid = refused(&err).is_some_and(|(status, body)| {
-            matches!(status, 400 | 403) && CALDAV.refuses_contents(body)
-        });
+        let invalid = CALDAV.is_invalid(&err);
         let err = self.error(err);
 
         match invalid {
@@ -887,7 +906,10 @@ mod tests {
     };
     use url::Url;
 
-    use crate::pim::{caldav::*, hand::*};
+    use crate::{
+        pim::{caldav::*, hand::*},
+        rfc4918::WebdavPropFailure,
+    };
 
     const EVENT: &[u8] = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:e1\r\n\
         DTSTART:20261221T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
@@ -1116,6 +1138,27 @@ mod tests {
         ran.ok();
     }
 
+    /// The probe moves where the credential goes: a server naming its path
+    /// is taken at its word, and a plain port answers no TLS.
+    #[test]
+    fn a_bare_http_origin_or_a_server_naming_a_path_is_not_probed() {
+        let servers = [
+            ("http://dav.x/", "PROPFIND /"),
+            ("https://dav.x/dav/", "PROPFIND /dav/"),
+            ("dav.x/dav", "PROPFIND /dav"),
+        ];
+
+        for (name, first) in servers {
+            let config = server(name);
+            let ran = hand(&[principal(), home_set()], open(&config));
+            assert_eq!(ran.lines(), [first, "PROPFIND /p/alice/"]);
+            assert_eq!(ran.header(0, "host"), Some("dav.x"));
+            assert!(ran.header(0, "authorization").is_some());
+            assert!(warned().is_empty());
+            ran.ok();
+        }
+    }
+
     #[test]
     fn a_credential_refused_on_opening_is_coded_secret() {
         let refused = [empty("401 Unauthorized")];
@@ -1235,6 +1278,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_calendar_created_twice_is_a_duplicate_however_it_is_spelled() {
+        for id in ["My Cal", "My%20Cal"] {
+            let (config, mut session) = home();
+            let params = PimCollectionCreateParams {
+                id: Some(id),
+                ..CREATE
+            };
+            let responses = [
+                empty("405 Method Not Allowed"),
+                multistatus(&listed("My%20Cal", "")),
+            ];
+            let create = config.calendar_create(IO, &mut session, &params);
+            let ran = hand(&responses, create);
+            assert_eq!(ran.lines()[0], "MKCALENDAR /cal/My%20Cal/");
+            assert_eq!(ran.err().code.name(), "calendar-duplicate");
+        }
+    }
+
+    #[test]
+    fn a_creation_refused_whose_listing_fails_stays_the_refusal() {
+        for (status, code) in [
+            ("405 Method Not Allowed", "backend"),
+            ("412 Precondition Failed", "precondition-failed"),
+        ] {
+            let (config, mut session) = home();
+            let responses = [empty(status), empty("500 Internal Server Error")];
+            let create = config.calendar_create(IO, &mut session, &CREATE);
+            let ran = hand(&responses, create);
+            assert_eq!(ran.lines(), ["MKCALENDAR /cal/w/", "PROPFIND /cal/"]);
+
+            let err = ran.err();
+            assert_eq!(err.code.name(), code);
+            assert!(err.text.contains(&status[..3]), "{}", err.text);
+            assert!(err.sources.is_empty());
+        }
+    }
+
     /// A server making no calendar answers 405 too, and a bare 403 asks no
     /// listing.
     #[test]
@@ -1288,6 +1369,23 @@ mod tests {
     }
 
     #[test]
+    fn a_colour_alone_is_the_one_property_written() {
+        let (config, mut session) = home();
+        let params = PimCollectionUpdateParams {
+            color: Some(None),
+            ..KEEP
+        };
+        let responses = [
+            multistatus(&listed("a", "")),
+            multistatus(&found("/cal/a/", "<a:calendar-color/>")),
+        ];
+        let update = config.calendar_update(IO, &mut session, &params);
+        let ran = hand(&responses, update);
+        assert_eq!(ran.lines(), ["PROPFIND /cal/", "PROPPATCH /cal/a/"]);
+        ran.ok();
+    }
+
+    #[test]
     fn a_colour_ignored_writes_nothing_else() {
         let (config, mut session) = home();
         let params = PimCollectionUpdateParams {
@@ -1334,6 +1432,22 @@ mod tests {
         assert_eq!(err.code.name(), "calendar-not-found");
         assert_eq!(err.text, "Calendar `a` not found");
         assert!(err.sources.is_empty());
+    }
+
+    /// A segment kept as served is not found under its decoded `/`, which
+    /// addresses another path.
+    #[test]
+    fn a_decoded_slash_is_another_calendar() {
+        let (config, mut session) = home();
+        let answer = [multistatus(&listed("a%2Fb", ""))];
+
+        for (id, code) in [("a%2Fb", None), ("a/b", Some("calendar-not-found"))] {
+            let params = PimCollectionUpdateParams { id, ..KEEP };
+            let update = config.calendar_update(IO, &mut session, &params);
+            let ran = hand(&answer, update);
+            let err = ran.output.err();
+            assert_eq!(err.map(|err| err.code.name()), code, "{id}");
+        }
     }
 
     /// The refusals of a deletion and of a listing stay the server's, a
@@ -1662,10 +1776,12 @@ mod tests {
         ];
         for conflict in conflicts {
             let conflict = precondition(conflict);
-            let conflict = [response("403 Forbidden", "", &conflict)];
-            let err = hand(&conflict, config.event_add(IO, session, &ADD)).err();
-            assert_eq!(err.code.name(), "item-duplicate");
-            assert!(err.sources.is_empty());
+            for status in ["403 Forbidden", "409 Conflict"] {
+                let refused = [response(status, "", &conflict)];
+                let err = hand(&refused, config.event_add(IO, session, &ADD)).err();
+                assert_eq!(err.code.name(), "item-duplicate");
+                assert!(err.sources.is_empty());
+            }
         }
     }
 
@@ -1674,9 +1790,12 @@ mod tests {
         let (config, mut session) = home();
         let session = &mut session;
         let bodies = [
+            precondition("<l:supported-calendar-data/>"),
             precondition("<l:valid-calendar-data/>"),
+            precondition("<l:valid-calendar-object-resource/>"),
             precondition("<l:supported-calendar-component/>"),
-            "Invalid iCalendar".into(),
+            "Invalid iCalendar: missing DTSTART".into(),
+            "Cannot parse VCALENDAR".into(),
         ];
         let params = update(Some("e"));
 
@@ -1693,7 +1812,24 @@ mod tests {
                 assert_eq!(err.code.name(), "event-invalid", "{status} {body}");
                 assert_eq!(err.text, "The server rejected the iCalendar as invalid");
                 assert_eq!(err.sources.len(), 1);
+                assert!(err.sources[0].contains(&status[..3]));
             }
+        }
+    }
+
+    /// A read answered 400 finds no item, a write answered 400 is refused.
+    #[test]
+    fn a_write_answered_400_naming_nothing_stays_the_refusal() {
+        let (config, mut session) = home();
+        let refused = [empty("400 Bad Request")];
+        let params = update(Some("e"));
+        let errors = [
+            hand(&refused, config.event_add(IO, &mut session, &ADD)).err(),
+            hand(&refused, config.event_update(IO, &mut session, &params)).err(),
+        ];
+        for err in errors {
+            assert_eq!(err.code.name(), "backend");
+            assert!(err.sources.is_empty());
         }
     }
 
@@ -1866,6 +2002,67 @@ mod tests {
             };
             let err = hand(&[], config.event_add(IO, session, &add)).err();
             assert_eq!(err.code.name(), "backend", "{id:?}");
+        }
+    }
+
+    /// What a caller reads of the answers to its own commands.
+    #[test]
+    fn a_failure_is_coded_without_being_taken() {
+        let refusal = |status, body: &str| {
+            let body = body.to_string();
+            WebdavClientError::Send(WebdavSendError::HttpStatus { status, body })
+        };
+        let (config, _) = home();
+
+        for (status, body, code) in [
+            (403, "Invalid iCalendar", "event-invalid"),
+            (403, "", "permission-denied"),
+            (401, "", "secret"),
+            (404, "", "backend"),
+        ] {
+            let err = refusal(status, body);
+            let read = CaldavPimConfig::error_code(&err);
+            assert_eq!(read.name(), code, "{status} {body}");
+            assert_eq!(config.error(err).code.name(), code);
+        }
+    }
+
+    #[test]
+    fn an_item_a_multistatus_gives_no_data_for_is_an_error_naming_it() {
+        let entry = |status, failures| WebdavUnreadableEntry {
+            id: "1".into(),
+            href: "/a/1".into(),
+            status,
+            failures,
+        };
+        let failure = WebdavPropFailure {
+            property: "data".into(),
+            status: 403,
+        };
+        let rows = [
+            (
+                entry(Some(429), vec![]),
+                "rate-limited",
+                "The server refused the item with status 429",
+            ),
+            (
+                entry(None, vec![failure]),
+                "permission-denied",
+                "The server refused the item data",
+            ),
+            (
+                entry(None, vec![]),
+                "event-unreadable",
+                "The server sent the item without its data",
+            ),
+        ];
+
+        for (entry, code, text) in rows {
+            let sources = Vec::from_iter(entry.failures.iter().map(ToString::to_string));
+            let (id, err) = CaldavPimConfig::unreadable_error(entry);
+            assert_eq!(id.as_deref(), Some("1"));
+            assert_eq!((err.code.name(), err.text.as_str()), (code, text));
+            assert_eq!(err.sources, sources);
         }
     }
 
