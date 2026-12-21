@@ -90,3 +90,5 @@ pub fn bearer_auth(token: &str) -> SecretString {
 }
 
 pub mod live;
+#[cfg(feature = "pim")]
+pub mod pim;

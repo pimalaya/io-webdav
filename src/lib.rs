@@ -64,8 +64,10 @@
 //! default, adds the coroutines and the commands with their session, with
 //! io-free, io-net, io-http's `client` feature and secrecy. `server` adds the
 //! `server` module: request body and header parsers plus multistatus and
-//! error body writers, for a server that owns its HTTP stack. The crate picks
-//! no TLS provider: the application's net module does.
+//! error body writers, for a server that owns its HTTP stack. `pim` adds the
+//! `pim` module, CardDAV bound to io-pim's contract, with io-pim and
+//! io-random. The crate picks no TLS provider: the application's net module
+//! does.
 //!
 //! ## Layout: one folder per RFC
 //!
@@ -91,11 +93,12 @@
 //! sync-collection REPORT and its tokens, protocol-neutral so both layers
 //! use it, plus the PROPFIND enumeration for a server implementing none.
 //!
-//! Two modules span the RFC modules and therefore live at the crate root.
+//! Three modules span the RFC modules and therefore live at the crate root.
 //! The optional [`client`] module (`client` feature) holds the `WebdavRun`
 //! and `WebdavRunAsync` commands, the `WebdavSession` they are lent and their
 //! error in `client::error`. The optional `server` module (`server` feature)
-//! is the server side, without a session.
+//! is the server side, without a session. The optional `pim` module (`pim`
+//! feature) serves io-pim's contact capabilities on that session.
 //!
 //! ## The coroutines
 //!
@@ -148,6 +151,9 @@ extern crate alloc;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod client;
+#[cfg(feature = "pim")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pim")))]
+pub mod pim;
 pub mod rfc4791;
 pub mod rfc4918;
 #[cfg(feature = "client")]

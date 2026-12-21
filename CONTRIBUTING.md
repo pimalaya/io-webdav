@@ -13,7 +13,7 @@ Everything below documents only what differs from the Pimalaya standards.
 
 ## Coverage
 
-The crate tests on two levels (GUIDELINES tests-002). Unit tests live in the closing `#[cfg(test)] mod tests` of the file they test and touch no network: the pure functions (parsers, body builders, paths, id checks, errors), and the session's own coroutines (`WebdavSession::run`, the principal and home set discoveries) driven by hand over io-net's vocabulary in src/client.rs, each connect, write and read answered in process. The public coroutines are driven by hand from tests/ (rfc4918, rfc4791, rfc5397, rfc6352, rfc6578, server), sharing one hand driver; tests/logs.rs, which installs a capturing logger, stays alone in its binary. Every behaviour the spec states is pinned by a test. Coverage is measured with cargo-tarpaulin (LLVM engine), locally and in CI; no line target is held.
+The crate tests on two levels (GUIDELINES tests-002). Unit tests live in the closing `#[cfg(test)] mod tests` of the file they test and touch no network: the pure functions (parsers, body builders, paths, id checks, errors), and the session's own coroutines (`WebdavSession::run`, the principal and home set discoveries) driven by hand over io-net's vocabulary in src/client.rs, each connect, write and read answered in process. The io-pim binding is driven the same way in src/pim.rs and src/pim/carddav.rs, on the driver of src/pim/hand.rs. The public coroutines are driven by hand from tests/ (rfc4918, rfc4791, rfc5397, rfc6352, rfc6578, server), sharing one hand driver; tests/logs.rs, which installs a capturing logger, stays alone in its binary. Every behaviour the spec states is pinned by a test. Coverage is measured with cargo-tarpaulin (LLVM engine), locally and in CI; no line target is held.
 
 The hand driver every HTTP crate of the family shares (`script`, `Run`, `send`, `ok`, `send_with`, `fail`, `decide`, `exchange`) lives in tests/common/script.rs: it resumes a coroutine in the test's thread and answers each HTTP request with the next canned reply, with no socket, catalogue or peer. Each test binary compiles tests/common on its own and uses a part of it, hence its `#![allow(dead_code)]`. No module stands in for a host or the network: the commands of `WebdavRun` run against real servers only, in the live suites below.
 
@@ -25,26 +25,26 @@ Two run against a local server bootstrapped by a script:
 
 ```sh
 ./tests/radicale.sh
-cargo test --test radicale -- --ignored
+cargo test --features pim --test radicale -- --ignored
 ```
 
 ```sh
 ./tests/stalwart.sh
-cargo test --test stalwart -- --ignored
+cargo test --features pim --test stalwart -- --ignored
 ```
 
-The Radicale script runs the server in a container with a single htpasswd user over plain HTTP on port 5232. The Stalwart script provisions one domain and one user, serving DAV on port 8080.
+The Radicale script runs the server in a container with a single htpasswd user over plain HTTP on port 5232. The Stalwart script provisions one domain and one user, serving DAV on port 8080. `RADICALE_URL` and `STALWART_URL` point the tests at another instance.
 
 Three run over HTTPS against a real account, each reading its credentials from the environment:
 
 ```sh
 FASTMAIL_EMAIL="user@fastmail.com" FASTMAIL_APP_PASSWORD="<app-password>" \
-  cargo test --test fastmail -- --ignored
+  cargo test --features pim --test fastmail -- --ignored
 ```
 
 ```sh
 GOOGLE_SERVICE_ACCOUNT_KEY_FILE="<key.json>" \
-  cargo test --test google -- --ignored
+  cargo test --features pim --test google -- --ignored
 ```
 
 ```sh
@@ -54,5 +54,7 @@ ICLOUD_EMAIL="user@icloud.com" ICLOUD_APP_PASSWORD="<app-password>" \
 ```
 
 Google acts as `google@pimalaya.org` through a service account with domain-wide delegation; `GOOGLE_ACCESS_TOKEN` takes a hand-minted token instead. Google and iCloud refuse collection creation, so their flows work inside an existing collection.
+
+The `pim` feature adds to these four suites the case of the io-pim binding (tests/common/pim.rs): every capability run through an endpoint, as an application runs them.
 
 Each flow cleans up what it created, on failure too.

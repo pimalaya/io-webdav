@@ -301,7 +301,7 @@ impl WebdavSession {
     }
 
     /// The path of the cached addressbook home set.
-    fn addressbook_home(&self) -> Result<String, WebdavClientError> {
+    pub(crate) fn addressbook_home(&self) -> Result<String, WebdavClientError> {
         let home = self.addressbook_home_set.as_ref();
         let home = home.ok_or(WebdavClientError::MissingAddressbookHomeSet)?;
         Ok(home.path().to_string())
@@ -317,7 +317,10 @@ impl WebdavSession {
 
     /// The path of the addressbook `addressbook_id`, its id checked, with its
     /// trailing slash (RFC 4918 §5.2).
-    fn addressbook_path(&self, addressbook_id: &str) -> Result<String, WebdavClientError> {
+    pub(crate) fn addressbook_path(
+        &self,
+        addressbook_id: &str,
+    ) -> Result<String, WebdavClientError> {
         let home = self.addressbook_home()?;
         check_collection_id(addressbook_id)?;
         Ok(collection_path(&home, addressbook_id))
@@ -334,7 +337,10 @@ impl WebdavSession {
 
     /// Caches the reports each of `addressbooks` advertises in
     /// [`Self::addressbook_reports`].
-    fn cache_addressbook_reports(&mut self, addressbooks: &BTreeSet<CarddavAddressbook>) {
+    pub(crate) fn cache_addressbook_reports(
+        &mut self,
+        addressbooks: &BTreeSet<CarddavAddressbook>,
+    ) {
         let reports = addressbooks
             .iter()
             .map(|book| (book.id.clone(), book.supported_reports.clone()));
@@ -402,7 +408,7 @@ impl WebdavSession {
 
     /// Discovers the addressbook home set unless cached, the principal
     /// first, then caches it.
-    async fn addressbook_home_discover<V: NetIo>(
+    pub(crate) async fn addressbook_home_discover<V: NetIo>(
         &mut self,
         io: Io<V>,
     ) -> Result<Url, WebdavClientError> {
@@ -1086,7 +1092,7 @@ fn check_resource_ids(ids: &[&str]) -> Result<(), WebdavClientError> {
 /// Turns a `PROPPATCH` outcome into a result: a property the server refused
 /// fails the command, and so does one it never mentioned, since RFC 4918
 /// §9.2.1 wants a propstat for every property the request carried.
-fn check_properties_accepted(out: WebdavProppatchOk) -> Result<(), WebdavClientError> {
+pub(crate) fn check_properties_accepted(out: WebdavProppatchOk) -> Result<(), WebdavClientError> {
     let WebdavProppatchOk {
         multistatus,
         requested,

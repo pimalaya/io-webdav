@@ -15,7 +15,7 @@
 //!
 //! ```sh
 //! GOOGLE_ACCESS_TOKEN="ya29...." \
-//! cargo test --test google -- --ignored
+//! cargo test --features pim --test google -- --ignored
 //! ```
 //!
 //! A Workspace service account instead signs its own assertions, so the run
@@ -24,7 +24,7 @@
 //! ```sh
 //! GOOGLE_SERVICE_ACCOUNT_KEY_FILE=key.json \
 //! GOOGLE_SERVICE_ACCOUNT_SUBJECT=google@pimalaya.org \
-//! cargo test --test google -- --ignored
+//! cargo test --features pim --test google -- --ignored
 //! ```
 //!
 //! CI passes the key itself rather than a path, as
@@ -84,10 +84,14 @@ use io_oauth::{
     },
 };
 use io_webdav::client::WebdavRun;
+#[cfg(feature = "pim")]
+use io_webdav::pim::WebdavPimAuth;
 use secrecy::ExposeSecret;
 use serde::Deserialize;
 use url::Url;
 
+#[cfg(feature = "pim")]
+use crate::common::pim::{self, PimChecks};
 use crate::common::{
     bearer_auth,
     live::{CarddavCardsChecks, Config, Live, caldav_items, carddav_cards, google_carddav_base},
@@ -260,6 +264,31 @@ fn carddav() {
             sync: false,
             if_match: false,
         },
+    );
+}
+
+/// The CardDAV binding of io-pim, inside the same address book.
+///
+/// Google gives a card a `UID` of its own, so a second one is no duplicate,
+/// and it applies a stale `If-Match`.
+#[cfg(feature = "pim")]
+#[test]
+#[ignore = "requires GOOGLE_ACCESS_TOKEN or a service account key, and --ignored"]
+fn pim_carddav() {
+    let token = token(Some(&subject()), &CARDDAV_SCOPES);
+    let addressbook_id = env::var("GOOGLE_ADDRESSBOOK_ID").unwrap_or("default".into());
+    let base = google_carddav_base(&token);
+    let checks = PimChecks {
+        duplicate: false,
+        if_match: false,
+        missing: false,
+    };
+    pim::carddav(
+        base.as_str(),
+        WebdavPimAuth::Bearer,
+        &token,
+        Some(&addressbook_id),
+        checks,
     );
 }
 

@@ -137,7 +137,7 @@ impl AsRef<Arc<NetView>> for Config {
 
 /// The configuration of the live catalogues, bounding every socket
 /// operation with [`TIMEOUT`].
-fn config() -> Config {
+pub fn config() -> Config {
     let view = NetView {
         connect_timeout: Some(TIMEOUT),
         read_timeout: Some(TIMEOUT),
@@ -155,7 +155,7 @@ fn config() -> Config {
 /// the flows run as parallel test threads, and a server answering one home-set
 /// for calendars and address books (Radicale does) has the two of them minting
 /// collection names into one collection.
-fn unique_suffix() -> String {
+pub fn unique_suffix() -> String {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 
     let millis = SystemTime::now()
@@ -180,7 +180,7 @@ fn unique_suffix() -> String {
 /// and every connection step panics on failure: a teardown that cannot reach
 /// the server any more must report that and step aside, never replace the
 /// failure the run was about to report.
-fn with_cleanup<T, B, C>(state: &mut T, body: B, cleanup: C)
+pub fn with_cleanup<T, B, C>(state: &mut T, body: B, cleanup: C)
 where
     B: FnOnce(&mut T),
     C: FnOnce(&mut T),
@@ -198,7 +198,7 @@ where
 
 /// Reports a failed teardown without panicking, naming what was left behind so
 /// it can be removed by hand.
-fn report_leftover(what: &str, id: &str, err: &dyn Debug) {
+pub fn report_leftover(what: &str, id: &str, err: &dyn Debug) {
     eprintln!("WARNING: could not clean up {what} {id}, remove it by hand: {err:?}");
 }
 
@@ -1380,7 +1380,7 @@ fn build_ics(uid: &str, summary: &str) -> String {
 
 /// Builds a minimal vCard 3.0 object, with the CRLF line endings RFC 6350 §3.2
 /// requires.
-fn build_vcf(uid: &str, name: &str) -> String {
+pub fn build_vcf(uid: &str, name: &str) -> String {
     [
         "BEGIN:VCARD",
         "VERSION:3.0",

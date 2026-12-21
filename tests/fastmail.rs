@@ -8,13 +8,18 @@
 //! ```sh
 //! FASTMAIL_EMAIL=test@fastmail.com \
 //! FASTMAIL_APP_PASSWORD=xxx \
-//! cargo test --test fastmail -- --ignored
+//! cargo test --features pim --test fastmail -- --ignored
 //! ```
 
 mod common;
 
 use std::env;
 
+#[cfg(feature = "pim")]
+use io_webdav::pim::WebdavPimAuth;
+
+#[cfg(feature = "pim")]
+use crate::common::pim::{self, PIM_CHECKS};
 use crate::common::{basic_auth, live};
 
 /// Full CalDAV calendar/event CRUD against Fastmail.
@@ -54,4 +59,16 @@ fn carddav() {
         "https://carddav.fastmail.com/dav/",
         Some(basic_auth(&email, &password)),
     );
+}
+
+/// Every capability of the CardDAV binding of io-pim.
+#[cfg(feature = "pim")]
+#[test]
+#[ignore = "requires FASTMAIL_{EMAIL,APP_PASSWORD} env vars and --ignored"]
+fn pim_carddav() {
+    let email = env::var("FASTMAIL_EMAIL").expect("FASTMAIL_EMAIL not set");
+    let password = env::var("FASTMAIL_APP_PASSWORD").expect("FASTMAIL_APP_PASSWORD not set");
+    let auth = WebdavPimAuth::Basic { username: email };
+    let server = "https://carddav.fastmail.com/dav/";
+    pim::carddav(server, auth, &password, None, PIM_CHECKS);
 }

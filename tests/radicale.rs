@@ -6,7 +6,7 @@
 //!
 //! ```sh
 //! ./tests/radicale.sh
-//! cargo test --test radicale -- --ignored
+//! cargo test --features pim --test radicale -- --ignored
 //! ```
 //!
 //! `RADICALE_URL` points the tests at another instance.
@@ -21,6 +21,11 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
+#[cfg(feature = "pim")]
+use io_webdav::pim::WebdavPimAuth;
+
+#[cfg(feature = "pim")]
+use crate::common::pim::{self, PIM_CHECKS};
 use crate::common::{basic_auth, live};
 
 const BASE_URL: &str = "http://localhost:5232/";
@@ -59,4 +64,17 @@ fn caldav_move() {
 fn carddav() {
     let _alone = alone();
     live::carddav(&base_url(), Some(basic_auth("test", "test")));
+}
+
+/// Every capability of the CardDAV binding of io-pim.
+#[cfg(feature = "pim")]
+#[test]
+#[ignore = "requires a running Radicale instance on localhost:5232 and --ignored"]
+fn pim_carddav() {
+    let _alone = alone();
+    let auth = WebdavPimAuth::Basic {
+        username: "test".into(),
+    };
+    pim::carddav(&base_url(), auth, "test", None, PIM_CHECKS);
+    pim::carddav_refused(&base_url(), "test");
 }

@@ -27,6 +27,7 @@ This library is composed of 2 layers, all no_std, behind the `client` feature (e
 - **Discovery**: current-user-principal lookup and home-set resolution, a redirect decided by the session (stopping by default) instead of followed.
 - **Incremental sync**: collection synchronization with sync tokens, batch multiget and ETag-only enumeration for change detection, on both calendars and address books.
 - **Authentication**: any `Authorization` header value (HTTP Basic, Bearer), held as a secret.
+- **io-pim backend** (requires `pim` feature): `pim::carddav::CarddavPimConfig` serves the address books and cards of an account through the contact capabilities of [io-pim](https://github.com/pimalaya/io-pim), on the `WebdavSession` its caller lends.
 - **Commands** (requires `client` feature): `WebdavRun` and `WebdavRunAsync`, every operation as a command of the application's catalogue, the connections of a session kept alive and reopened once the server closed them. The crate ships no client and picks no TLS provider: the catalogue's net module connects.
 - **Server side** (`server` feature): session-free parsers for request bodies and WebDAV headers, plus multistatus and `DAV:error` writers, for a server that owns its HTTP stack.
 
