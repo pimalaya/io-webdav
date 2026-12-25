@@ -19,7 +19,7 @@ use std::env;
 use io_webdav::pim::WebdavPimAuth;
 
 #[cfg(feature = "pim")]
-use crate::common::pim::{self, PIM_CHECKS};
+use crate::common::pim::{self, PIM_CHECKS, PimChecks};
 use crate::common::{basic_auth, live};
 
 /// Full CalDAV calendar/event CRUD against Fastmail.
@@ -73,7 +73,8 @@ fn pim_carddav() {
     pim::carddav(server, auth, &password, None, PIM_CHECKS);
 }
 
-/// Every capability of the CalDAV binding of io-pim.
+/// Every capability of the CalDAV binding of io-pim, a calendar of Fastmail
+/// holding `VEVENT` alone.
 #[cfg(feature = "pim")]
 #[test]
 #[ignore = "requires FASTMAIL_{EMAIL,APP_PASSWORD} env vars and --ignored"]
@@ -82,5 +83,9 @@ fn pim_caldav() {
     let password = env::var("FASTMAIL_APP_PASSWORD").expect("FASTMAIL_APP_PASSWORD not set");
     let auth = WebdavPimAuth::Basic { username: email };
     let server = "https://caldav.fastmail.com/dav/";
-    pim::caldav::caldav(server, auth, &password, None, PIM_CHECKS);
+    let checks = PimChecks {
+        todo: false,
+        ..PIM_CHECKS
+    };
+    pim::caldav::caldav(server, auth, &password, None, checks);
 }

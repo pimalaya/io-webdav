@@ -47,6 +47,7 @@ pub const PIM_CHECKS: PimChecks = PimChecks {
     duplicate: true,
     if_match: true,
     missing: true,
+    todo: true,
 };
 
 /// An id no address book of an account carries.
@@ -70,6 +71,8 @@ pub struct PimChecks {
     /// Expect the cards of an address book that does not exist to be not
     /// found.
     pub missing: bool,
+    /// Expect a calendar created to hold a to-do beside events.
+    pub todo: bool,
 }
 
 /// An application holding one account, and what a run created in it.

@@ -137,6 +137,21 @@ impl PimLive {
         Ok(read.item)
     }
 
+    /// The version of the event `id`: what its GET states, else, Google
+    /// stating none there, what the listing does.
+    fn version(&mut self, calendar: &str, id: &str) -> String {
+        let read = self.get(calendar, id);
+        let read = read.unwrap_or_else(|err| panic!("EVENT GET: {}", chain(&err)));
+        if let Some(etag) = read.etag {
+            return etag;
+        }
+
+        let event = Some(PimComponentKind::Event);
+        let (items, _) = self.list(calendar, event, page(0, None));
+        let item = items.into_iter().find(|item| item.id == id);
+        item.and_then(|item| item.etag).expect("etag")
+    }
+
     fn update(
         &mut self,
         calendar: &str,
@@ -317,18 +332,20 @@ fn events(live: &mut PimLive, calendar: &str, own: bool, checks: PimChecks) {
         let (last, more) = live.list(calendar, event, page(2, Some(2)));
         assert!(!more);
         assert_eq!(whole, Vec::from_iter(first.into_iter().chain(last)));
-        kinds(live, calendar, &uid(3));
+        if checks.todo {
+            kinds(live, calendar, &uid(3));
+        }
     }
 
     let id = ids[0].as_str();
     windows(live, calendar, id);
     assert!(live.lists(calendar, event, PimEventScope::Uid(&uid(0)), id));
 
+    let stale = live.version(calendar, id);
     let read = live.get(calendar, id);
     let read = read.unwrap_or_else(|err| panic!("EVENT GET: {}", chain(&err)));
     let ical = String::from_utf8(read.contents.expect("contents")).unwrap();
     assert!(ical.contains("PIM 0"), "{ical}");
-    let stale = read.etag.expect("etag");
 
     let renamed = ical.replace("PIM 0", "PIM renamed");
     let updated = live.update(calendar, id, &renamed, None);
@@ -342,14 +359,14 @@ fn events(live: &mut PimLive, calendar: &str, own: bool, checks: PimChecks) {
     let read = live.get(calendar, id).expect("EVENT GET after the update");
     let current = String::from_utf8(read.contents.expect("contents")).unwrap();
     assert!(current.contains("PIM renamed"), "{current}");
-    let etag = read.etag.expect("etag");
+    let etag = live.version(calendar, id);
 
     let again = current.replace("PIM renamed", "PIM again");
     let updated = live.update(calendar, id, &again, Some(&etag));
     updated.unwrap_or_else(|err| panic!("EVENT UPDATE gated: {}", chain(&err)));
 
-    let etag = live.get(calendar, id).expect("EVENT GET").etag;
-    let deleted = live.delete(calendar, id, etag.as_deref());
+    let etag = live.version(calendar, id);
+    let deleted = live.delete(calendar, id, Some(&etag));
     deleted.unwrap_or_else(|err| panic!("EVENT DELETE: {}", chain(&err)));
     let gone = live.get(calendar, id);
     assert_code(gone, PimErrorCode::EventNotFound, "GET deleted");

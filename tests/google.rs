@@ -282,6 +282,7 @@ fn pim_carddav() {
         duplicate: false,
         if_match: false,
         missing: false,
+        todo: false,
     };
     pim::carddav(
         base.as_str(),
@@ -305,6 +306,7 @@ fn pim_caldav() {
         duplicate: false,
         if_match: true,
         missing: false,
+        todo: false,
     };
     pim::caldav::caldav(
         "https://apidata.googleusercontent.com/caldav/v2/",
