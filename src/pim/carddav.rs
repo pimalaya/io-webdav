@@ -47,15 +47,22 @@ use io_pim::{
     },
     error::{PimError, PimErrorCode, Result},
     session::{PimBackend, PimSessionOpen},
+    sync::{
+        PimSync, PimSyncBodyIo, PimSyncFetchParams, PimSyncListed, PimSyncListing, PimSyncParams,
+    },
 };
 use io_random::RandomIo;
 use secrecy::SecretString;
 
 use crate::{
-    client::{WebdavSession, check_properties_accepted, error::WebdavClientError},
+    client::{
+        WebdavSession, check_properties_accepted, check_resource_ids, error::WebdavClientError,
+    },
     pim::{
         WebdavPimAuth, WebdavPimListed, WebdavPimRoot, WebdavPimService, asks_listing, is_missing,
-        item, lacks_collection, uuid_v4,
+        item, lacks_collection,
+        sync::{WebdavPimBodies, WebdavPimSync, may_sync},
+        uuid_v4,
     },
     rfc4918::{check_collection_id, check_resource_id, typed::WebdavUnreadableEntry},
     rfc6352::{
@@ -69,6 +76,7 @@ use crate::{
             create::carddav_card_create,
             delete::carddav_card_delete,
             list::{CarddavCardListOptions, carddav_card_list},
+            multiget::carddav_card_multiget,
             read::{CarddavCardBody, carddav_card_read},
             update::carddav_card_update,
         },
@@ -104,9 +112,9 @@ pub struct CarddavPimConfig {
     /// the application numbers them in its net module: the session opened
     /// carries it ([`WebdavSession::profile`]).
     pub profile: NetProfile,
-    /// Told each thing a user must know of the discovery, as it happens:
-    /// the server moved to another origin, which now receives the
-    /// credential, or a redirect ignored.
+    /// Told each thing a user must know, as it happens: the discovery moved
+    /// the server to another origin, which now receives the credential, or
+    /// ignored a redirect; a sync skipped a row naming no member.
     ///
     /// A call and not a list on the session, which a discovery failing next
     /// never gives, and which a first call failing closes.
@@ -231,7 +239,9 @@ impl<V: NetIo> PimSessionOpen<V> for CarddavPimConfig {
             return Ok(session);
         }
 
-        CARDDAV.probe(io, &mut session, self.warn).await;
+        if let WebdavPimRoot::Server(_) = &self.root {
+            CARDDAV.probe(io, &mut session, self.warn).await;
+        }
 
         if let Err(err) = session.addressbook_home_discover(io).await {
             let _ = session.layer.close(io).await;
@@ -547,6 +557,45 @@ impl<V: NetIo> PimCardDelete<V> for CarddavPimConfig {
 /// Unsupported: a caller matches the cards it lists.
 impl<V> PimCardSearch<V> for CarddavPimConfig {}
 
+/// By `sync-collection` (RFC 6578), else by `PROPFIND`, bodies by multiget.
+/// It lists no head: what arrives during a round is in the next delta.
+impl<V: NetIo + PimSyncBodyIo> PimSync<V> for CarddavPimConfig {
+    async fn enumerate(
+        &self,
+        io: Io<V>,
+        session: &mut WebdavSession,
+        params: &PimSyncParams<'_>,
+    ) -> Result<PimSyncListed> {
+        let collection = params.collection;
+        let failed = |err| self.addressbook_error(collection, err);
+
+        if let PimSyncListing::Items(ids) = params.listing {
+            let bodies = bodies(io, session, collection, ids).await;
+            return bodies.map(WebdavPimBodies::listed).map_err(failed);
+        }
+
+        let sync = WebdavPimSync {
+            name: CARDDAV.name,
+            path: session.addressbook_path(collection).map_err(failed)?,
+            reports: may_sync(&session.addressbook_reports, collection),
+            warn: self.warn,
+        };
+        let listed = sync.enumerate(io, session, params.listing).await;
+        listed.map_err(failed)
+    }
+
+    async fn fetch(
+        &self,
+        io: Io<V>,
+        session: &mut WebdavSession,
+        params: &PimSyncFetchParams<'_>,
+    ) -> Result<Vec<String>> {
+        let bodies = bodies(io, session, params.collection, params.ids).await;
+        let bodies = bodies.map_err(|err| self.addressbook_error(params.collection, err))?;
+        bodies.hand_over(io).await
+    }
+}
+
 /// Refuses an address book id no collection can have (empty, or holding an
 /// empty, `.` or `..` segment), not found.
 pub fn carddav_addressbook_id_check(id: &str) -> Result<()> {
@@ -615,6 +664,35 @@ async fn card<V: NetIo>(
     });
 
     Ok(read.await?)
+}
+
+/// Reads the cards `ids` at once, no request sent for none.
+async fn bodies<V: NetIo>(
+    io: Io<V>,
+    session: &mut WebdavSession,
+    addressbook: &str,
+    ids: &[&str],
+) -> result::Result<WebdavPimBodies, WebdavClientError> {
+    let path = session.addressbook_path(addressbook)?;
+    check_resource_ids(ids)?;
+
+    if ids.is_empty() {
+        return Ok(WebdavPimBodies {
+            items: Vec::new(),
+            unreadable: Vec::new(),
+        });
+    }
+
+    let multiget = session.run(io, async |http, base, auth, ua| {
+        carddav_card_multiget(http, base, auth, ua, &path, ids).await
+    });
+    let read = multiget.await?;
+    let items = read.cards.into_iter();
+
+    Ok(WebdavPimBodies {
+        items: items.map(|card| (card.id, card.etag, card.data)).collect(),
+        unreadable: read.unreadable,
+    })
 }
 
 #[cfg(test)]
@@ -763,6 +841,15 @@ mod tests {
 
         let ran = hand(&[], config.session_close(IO, session));
         assert_eq!(ran.closed, 1);
+        ran.ok();
+    }
+
+    #[test]
+    fn a_base_opens_on_the_home_set_unprobed() {
+        let base = Url::parse("https://dav.x/").unwrap();
+        let config = config(WebdavPimRoot::Base(base));
+        let ran = hand(&[principal(), home_set()], open(&config));
+        assert_eq!(ran.lines(), ["PROPFIND /", "PROPFIND /p/alice/"]);
         ran.ok();
     }
 

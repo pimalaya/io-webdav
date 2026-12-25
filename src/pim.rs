@@ -14,6 +14,7 @@ pub mod caldav;
 pub mod carddav;
 #[cfg(test)]
 mod hand;
+mod sync;
 
 use core::error::Error;
 
@@ -57,6 +58,9 @@ pub enum WebdavPimRoot {
     /// read as `https`. Of a bare `https` origin, the well-known URI (RFC
     /// 6764) is probed first.
     Server(String),
+    /// The context root itself, from which the home set is discovered when
+    /// the session opens, no well-known URI probed.
+    Base(Url),
     /// The home set itself, no request sent when the session opens.
     Home(Url),
 }
@@ -74,6 +78,8 @@ pub enum WebdavPimAuth {
     },
     /// The secret as an OAuth 2.0 bearer token (RFC 6750).
     Bearer,
+    /// The secret as the whole value of the header, its scheme included.
+    Header,
 }
 
 impl WebdavPimAuth {
@@ -87,6 +93,7 @@ impl WebdavPimAuth {
                 .map_err(|err| PimError::caused(PimErrorCode::Backend, &err))?
                 .to_authorization(),
             Self::Bearer => HttpAuthBearer::new(secret.expose_secret()).to_authorization(),
+            Self::Header => return Ok(Some(secret)),
         };
 
         Ok(Some(header.into()))
@@ -128,7 +135,7 @@ impl WebdavPimService {
     ) -> Result<WebdavSession> {
         let base_url = match root {
             WebdavPimRoot::Server(server) => self.server_parse(server)?,
-            WebdavPimRoot::Home(home) => home.clone(),
+            WebdavPimRoot::Base(root) | WebdavPimRoot::Home(root) => root.clone(),
         };
 
         Ok(WebdavSession::new(base_url, http_auth))

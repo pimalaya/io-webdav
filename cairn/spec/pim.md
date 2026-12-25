@@ -143,3 +143,28 @@ With a `take`, `event_list` SHALL enumerate the items by id with their ETag alon
 
 ### Requirement: What bindings share
 What both bindings need SHALL live in `pim`, told apart by a `WebdavPimService` (its names, its codes, how its servers refuse the contents of an item): the header, the reading of a server, the probe, the codes, the 401 of an account with no credential, the page cut over the items read, the unreadable items and the random UUID. The status 401 of an item in a listing SHALL give it no code, the credential having listed it: the item is unreadable.
+
+### Requirement: A context root and a whole header
+`WebdavPimRoot::Base` SHALL be the URL the principal then the home set are discovered from when the session opens, as written, no well-known URI probed. `WebdavPimAuth::Header` SHALL send the secret as the whole value of the `Authorization` header, its scheme included.
+
+#### Scenario: A context root
+- GIVEN the root `Base` of `https://x.org/`
+- WHEN the session opens
+- THEN its first request is the principal PROPFIND of that URL
+
+### Requirement: The bindings list a collection for a sync
+Both bindings SHALL implement io-pim's `PimSync`, with no head. A checkpoint SHALL be the sync token of the server, empty when it gives none, an empty one reading as no checkpoint. A page SHALL be one `sync-collection` report: the members with their ETag as revision, the ones answered 404 or 410 gone, any other status told in `errored`, and what is no member of the collection left out. A report the server truncated (RFC 6578 section 3.6) SHALL give its token as the `cursor` of the page, not as its checkpoint. A page naming an item in error SHALL give no checkpoint. A token the server rejects SHALL be answered `CursorRejected`.
+
+A collection whose `supported-report-set`, read while listing, lacks the report, or a server naming the `supported-report` precondition or answering 405 or 501, SHALL be listed with one `PROPFIND` of the ETags, as a round with no checkpoint, whatever was asked. A refusal of any other kind SHALL fail the page.
+
+`fetch` SHALL read a batch with one multiget, each body handed over whole through io-pim's `PimSyncBody` requests with its ETag, and answer gone the members the server says it does not hold; one it answers without data SHALL be left unanswered.
+
+#### Scenario: A truncated first listing
+- GIVEN a server answering the first report with 507 for the collection and the token `t1`
+- WHEN the next page is asked with that cursor
+- THEN the report carries `t1`, and only its last page gives a checkpoint
+
+#### Scenario: No sync-collection
+- GIVEN an address book advertising `addressbook-multiget` and `addressbook-query` alone
+- WHEN a delta is asked
+- THEN no REPORT is sent, and a PROPFIND lists it as a round

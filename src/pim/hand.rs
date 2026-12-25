@@ -24,13 +24,19 @@ use io_free::{
     vocab,
 };
 use io_net::{NetAnswer, NetError, NetOutput, NetYield, connect::NetConnectTo};
-use io_pim::error::{PimError, Result};
+use io_pim::{
+    error::{PimError, Result},
+    sync::{PimSyncBodyChunk, PimSyncBodyEnd, PimSyncBodyStart},
+};
 use io_random::RandomBytes;
 
 vocab! {
     Hand, HandYield, HandOutput {
         Net(group io_net::net_group),
         Random(RandomBytes),
+        Start(PimSyncBodyStart),
+        Chunk(PimSyncBodyChunk),
+        End(PimSyncBodyEnd),
     }
 }
 
@@ -47,6 +53,8 @@ pub(crate) struct Ran<T> {
     pub connects: Vec<NetConnectTo>,
     /// How many connections were closed.
     pub closed: usize,
+    /// Each body handed over, `id: contents @revision`.
+    pub bodies: Vec<String>,
 }
 
 impl<T> Ran<Result<T>> {
@@ -98,6 +106,7 @@ pub(crate) fn hand<F: Future>(responses: &[Vec<u8>], coroutine: F) -> Ran<F::Out
     let mut written = Vec::new();
     let mut connects = Vec::new();
     let mut closed = 0;
+    let mut bodies: Vec<String> = Vec::new();
 
     let output = loop {
         let (request, mut answer) = match pump.resume() {
@@ -132,6 +141,21 @@ pub(crate) fn hand<F: Future>(responses: &[Vec<u8>], coroutine: F) -> Ran<F::Out
             HandYield::Random(len) => {
                 answer.reply(HandOutput::Random(Ok(alloc::vec![0xff; len])));
             }
+            HandYield::Start(id) => {
+                bodies.push(format!("{id}: "));
+                answer.reply(HandOutput::Start(Ok(())));
+            }
+            HandYield::Chunk(bytes) => {
+                let chunk = str::from_utf8(&bytes).unwrap();
+                bodies.last_mut().unwrap().push_str(chunk);
+                answer.reply(HandOutput::Chunk(Ok(())));
+            }
+            HandYield::End(revision) => {
+                let revision = revision.unwrap_or_default();
+                let body = bodies.last_mut().unwrap();
+                body.push_str(&format!(" @{revision}"));
+                answer.reply(HandOutput::End(Ok(())));
+            }
             _ => panic!("a binding asks no other request"),
         }
     };
@@ -142,6 +166,7 @@ pub(crate) fn hand<F: Future>(responses: &[Vec<u8>], coroutine: F) -> Ran<F::Out
         requests,
         connects,
         closed,
+        bodies,
     }
 }
 

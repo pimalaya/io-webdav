@@ -51,6 +51,9 @@ use io_pim::{
     },
     error::{PimError, PimErrorCode, Result},
     session::{PimBackend, PimSessionOpen},
+    sync::{
+        PimSync, PimSyncBodyIo, PimSyncFetchParams, PimSyncListed, PimSyncListing, PimSyncParams,
+    },
 };
 use io_random::RandomIo;
 use secrecy::SecretString;
@@ -61,6 +64,7 @@ use crate::{
     },
     pim::{
         WebdavPimAuth, WebdavPimListed, WebdavPimRoot, WebdavPimService, is_missing, item, refused,
+        sync::{WebdavPimBodies, WebdavPimSync, may_sync},
         uuid_v4,
     },
     rfc4791::{
@@ -118,9 +122,9 @@ pub struct CaldavPimConfig {
     /// the application numbers them in its net module: the session opened
     /// carries it ([`WebdavSession::profile`]).
     pub profile: NetProfile,
-    /// Told each thing a user must know of the discovery, as it happens:
-    /// the server moved to another origin, which now receives the
-    /// credential, or a redirect ignored.
+    /// Told each thing a user must know, as it happens: the discovery moved
+    /// the server to another origin, which now receives the credential, or
+    /// ignored a redirect; a sync skipped a row naming no member.
     pub warn: fn(&str),
 }
 
@@ -319,7 +323,9 @@ impl<V: NetIo> PimSessionOpen<V> for CaldavPimConfig {
             return Ok(session);
         }
 
-        CALDAV.probe(io, &mut session, self.warn).await;
+        if let WebdavPimRoot::Server(_) = &self.root {
+            CALDAV.probe(io, &mut session, self.warn).await;
+        }
 
         if let Err(err) = session.calendar_home_discover(io).await {
             let _ = session.layer.close(io).await;
@@ -701,6 +707,45 @@ impl<V: NetIo> PimEventDelete<V> for CaldavPimConfig {
 /// Unsupported: a caller matches the events it lists.
 impl<V> PimEventSearch<V> for CaldavPimConfig {}
 
+/// By `sync-collection` (RFC 6578), else by `PROPFIND`, bodies by multiget.
+/// It lists no head: what arrives during a round is in the next delta.
+impl<V: NetIo + PimSyncBodyIo> PimSync<V> for CaldavPimConfig {
+    async fn enumerate(
+        &self,
+        io: Io<V>,
+        session: &mut WebdavSession,
+        params: &PimSyncParams<'_>,
+    ) -> Result<PimSyncListed> {
+        let collection = params.collection;
+        let failed = |err| self.error(err);
+
+        if let PimSyncListing::Items(ids) = params.listing {
+            let bodies = bodies(io, session, collection, ids).await;
+            return bodies.map(WebdavPimBodies::listed).map_err(failed);
+        }
+
+        let sync = WebdavPimSync {
+            name: CALDAV.name,
+            path: session.calendar_path(collection).map_err(failed)?,
+            reports: may_sync(&session.calendar_reports, collection),
+            warn: self.warn,
+        };
+        let listed = sync.enumerate(io, session, params.listing).await;
+        listed.map_err(failed)
+    }
+
+    async fn fetch(
+        &self,
+        io: Io<V>,
+        session: &mut WebdavSession,
+        params: &PimSyncFetchParams<'_>,
+    ) -> Result<Vec<String>> {
+        let bodies = bodies(io, session, params.collection, params.ids).await;
+        let bodies = bodies.map_err(|err| self.error(err))?;
+        bodies.hand_over(io).await
+    }
+}
+
 /// Refuses a calendar id no collection can have (empty, or holding an
 /// empty, `.` or `..` segment), not found.
 pub fn caldav_calendar_id_check(id: &str) -> Result<()> {
@@ -892,6 +937,35 @@ async fn event_put<V: NetIo>(
     Ok(PimItemUpdated {
         etag: update.await?.etag,
         ..Default::default()
+    })
+}
+
+/// Reads the items `ids` at once, no request sent for none.
+async fn bodies<V: NetIo>(
+    io: Io<V>,
+    session: &mut WebdavSession,
+    calendar: &str,
+    ids: &[&str],
+) -> result::Result<WebdavPimBodies, WebdavClientError> {
+    let path = session.calendar_path(calendar)?;
+    check_resource_ids(ids)?;
+
+    if ids.is_empty() {
+        return Ok(WebdavPimBodies {
+            items: Vec::new(),
+            unreadable: Vec::new(),
+        });
+    }
+
+    let multiget = session.run(io, async |http, base, auth, ua| {
+        caldav_item_multiget(http, base, auth, ua, &path, ids).await
+    });
+    let read = multiget.await?;
+    let items = read.items.into_iter();
+
+    Ok(WebdavPimBodies {
+        items: items.map(|item| (item.id, item.etag, item.data)).collect(),
+        unreadable: read.unreadable,
     })
 }
 
