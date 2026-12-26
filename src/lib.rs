@@ -5,7 +5,7 @@
 //! # io-webdav
 //!
 //! I/O-free WebDAV, CalDAV and CardDAV client coroutines on
-//! [io-free](https://github.com/pimalaya/io-free): every request is a plain
+//! [io-free](https://github.com/io-free/io-free): every request is a plain
 //! `async fn` asking io-http's `HttpSend` of its host instead of performing
 //! I/O itself (the request goes up, an owned response comes back). Who
 //! answers it is the application's choice: io-http's layer over io-net's
