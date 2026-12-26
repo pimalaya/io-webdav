@@ -23,6 +23,8 @@ All notable changes to this project are documented in this file. The format is b
 - Stopped logging request bodies: `WebdavRequest::body` traced it whole, an iCalendar or vCard payload included. A response body is still traced whole at trace level: the multistatus a `PROPFIND`, a `PROPPATCH` or a `REPORT` answers, the calendar and address data a `REPORT` returns included.
 - Raised the minimum supported Rust version from 1.89 to 1.92, the family's single MSRV, the threshold io-imap's and io-smtp's async clients need.
 - **BREAKING**: Moved onto io-net, io-free holding no request since its split of 2026-12-13: `WebdavRun` and `WebdavRunAsync` are implemented for every runner whose vocabulary is `io_net::NetIo` in place of `io_free::net::NetIo`, `WebdavSession::profile` is an `io_net::connect::NetProfile` in place of `io_free::net::connect::NetProfile`, and the network errors the commands carry through io-http's `HttpSendError` are `io_net::NetError`. A catalogue names io-net-std's net module (`net: io_net_std;`) and io-env-std's env module (`env: io_env_std;`) in place of io-free-hosts' `net::std` and `env::std`. The `client` feature pulls io-net beside io-free.
+- **BREAKING**: Changed `server::header::WebdavIfList::resource` from `Option<String>` to `Option<Arc<str>>`, one resource tag shared by the lists it heads.
+- Changed the characters XML 1.0 forbids (the control ones but the tab and the line ends) to be written as U+FFFD in every text the crate writes, where one made the whole document malformed.
 
 ### Added
 
@@ -35,6 +37,13 @@ All notable changes to this project are documented in this file. The format is b
 ### Fixed
 
 - Fixed the URLs errors and log lines print, shown through io-http's `HttpUrlLog` (the userinfo marked, the query values redacted, no fragment) where a server's URL or href could carry a password or a token: the `UnexpectedRedirect` of `WebdavSendError` and `WebdavFollowRedirectsError` and the `DiscoveryRelocated` of `WebdavClientError` in their message and their `Debug`, the href of `WebdavMemberFailure` (so of `WebdavSendError::MemberFailures`) and of `WebdavMultistatusParseError::InvalidProps` in their `Display` and their `Debug` (under the `client` feature, which brings io-http), and the hrefs the collection listings and the enumeration trace. The fields keep the full value. The `Debug` of `WebdavSession` shows its URLs the same way and the credential redacted.
+
+### Security
+
+- Fixed `rfc4918::resolve` leaving the origin of its base for a path that is a URL of its own, and `rfc4918::resolve_href` accepting an href whose path is opaque (`x:http://other.example/`): a request carries the credential where its URL points. A home set or a principal under such an href is now read as none.
+- Fixed the request body parsers of `server` keeping an element with every namespace declaration in scope written again on each of them: a body of 100 KiB made an answer of hundreds of megabytes. At most 64 declarations of 4096 octets together (`BODY_MAX_NAMESPACES`, `BODY_MAX_NAMESPACES_LEN`) are in scope of an element, past which the body fails with the new `WebdavBodyParseError::TooManyNamespaces`.
+- Fixed the same parsers accepting a body that is not well formed (an undeclared entity, a forbidden character, a duplicate attribute, a wrong end tag): kept as a dead property and given back as sent, it broke every answer holding it, for every client of the collection. Such a body is now refused, as RFC 4918 §8.2 asks.
+- Fixed an `If` header copying its resource tag into each of its lists, a header of 64 KiB taking hundreds of megabytes.
 
 ## [0.14.0] - 2026-11-24
 

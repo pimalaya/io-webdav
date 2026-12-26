@@ -67,7 +67,9 @@ use serde::{
 };
 use url::Url;
 
-use crate::rfc4918::xml::{XmlEvent, XmlScanner, attr, decode_attr, decode_text, same_name};
+use crate::rfc4918::xml::{
+    XmlEvent, XmlScanner, attr, decode_attr, decode_text, is_char, same_name,
+};
 
 /// WebDAV namespace (RFC 4918), emitted with the `D` prefix the RFC examples
 /// use and assumed by the literal `D:` of the body generators.
@@ -655,9 +657,11 @@ pub fn xmlns_decls(namespaces: &[WebdavNamespace]) -> String {
     out
 }
 
-/// Escapes XML text content (`&`, `<`, `>`).
+/// Escapes XML text content (`&`, `<`, `>`), a character XML 1.0 forbids
+/// even escaped, such as a control one, becoming U+FFFD.
 pub fn escape_text(text: &str) -> String {
-    text.replace('&', "&amp;")
+    text.replace(|c| !is_char(c), "\u{FFFD}")
+        .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
@@ -1285,7 +1289,8 @@ fn push_text<'a>(text: &mut Cow<'a, str>, piece: Cow<'a, str>) {
 ///
 /// An empty path returns `base_url` unchanged, an absolute path replaces the
 /// base path and a relative one is appended to it. Falls back to `base_url`
-/// when the join fails.
+/// when the join fails or leaves its origin: a request carries the credential
+/// where its URL points.
 pub fn resolve(base_url: &Url, path: &str) -> Url {
     if path.is_empty() {
         return base_url.clone();
@@ -1305,7 +1310,10 @@ pub fn resolve(base_url: &Url, path: &str) -> Url {
         base.set_path(&new_path);
     }
 
-    base.join(path).unwrap_or_else(|_| base_url.clone())
+    match base.join(path) {
+        Ok(url) if url.origin() == base_url.origin() => url,
+        _ => base_url.clone(),
+    }
 }
 
 /// Reads the `ETag` header (RFC 9110 §8.8.3) out of an HTTP response: the
@@ -1316,13 +1324,16 @@ pub fn read_etag(response: &HttpResponse) -> Option<String> {
 }
 
 /// Resolves an `<href>` value against `base_url`, joining when the href is
-/// relative. Returns [`None`] when the href cannot be parsed.
+/// relative. Returns [`None`] when the href cannot be parsed, or when its path
+/// is opaque (`x:http://evil.example/`), which can be a URL of its own.
 pub fn resolve_href(base_url: &Url, href: &str) -> Option<Url> {
-    match Url::parse(href) {
-        Ok(url) => Some(url),
-        Err(url::ParseError::RelativeUrlWithoutBase) => base_url.join(href).ok(),
-        Err(_) => None,
-    }
+    let url = match Url::parse(href) {
+        Ok(url) => url,
+        Err(url::ParseError::RelativeUrlWithoutBase) => base_url.join(href).ok()?,
+        Err(_) => return None,
+    };
+
+    (!url.cannot_be_a_base()).then_some(url)
 }
 
 /// Trace-logs every property of `entry` whose local name is not in `known`, so
@@ -2209,6 +2220,35 @@ mod tests {
         assert_eq!(&url, base());
     }
 
+    /// A control character makes a whole document unreadable, escaped or
+    /// not: it is replaced, in a text as in an attribute.
+    #[test]
+    fn a_character_xml_forbids_is_replaced() {
+        let text = "a\u{1}\u{b}\u{fffe}\t\r\n<&>\u{1f600}";
+        let escaped = "a\u{fffd}\u{fffd}\u{fffd}\t\r\n&lt;&amp;&gt;\u{1f600}";
+        assert_eq!(escape_text(text), escaped);
+        assert_eq!(escape_attr(text), escaped);
+    }
+
+    /// A path that is a URL of its own, as the opaque path of an href like
+    /// `x:http://evil.example/`, never takes the request elsewhere.
+    #[test]
+    fn resolve_never_leaves_the_origin_of_the_base() {
+        for path in [
+            "http://evil.example/steal/",
+            "https://evil.example/steal/",
+            "HTTPS:evil.example/steal/",
+            "https:\\\\evil.example/steal/",
+            "\\\\evil.example\\steal",
+            "//evil.example/steal/",
+            "ftp://evil.example/",
+            "x:http://evil.example/",
+        ] {
+            let url = resolve(base(), path);
+            assert_eq!(url.origin(), base().origin(), "{path}: {url}");
+        }
+    }
+
     #[test]
     fn resolve_href_joins_relative_and_rejects_invalid() {
         let absolute = resolve_href(base(), "https://other.example.org/p/").unwrap();
@@ -2221,6 +2261,7 @@ mod tests {
         );
 
         assert!(resolve_href(base(), "http://exa mple.org/x").is_none());
+        assert!(resolve_href(base(), "x:http://evil.example/").is_none());
     }
 
     #[cfg(feature = "client")]

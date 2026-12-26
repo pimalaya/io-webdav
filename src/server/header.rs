@@ -10,6 +10,7 @@ use core::{fmt, str};
 
 use alloc::{
     string::{String, ToString},
+    sync::Arc,
     vec::Vec,
 };
 
@@ -57,8 +58,9 @@ pub struct WebdavIf {
 /// One list of an `If` header: matches when every condition does.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WebdavIfList {
-    /// The resource tag of a tagged list, [`None`] for the request URI.
-    pub resource: Option<String>,
+    /// The resource tag of a tagged list, [`None`] for the request URI,
+    /// shared between the lists it heads.
+    pub resource: Option<Arc<str>>,
     /// The conditions.
     pub conditions: Vec<WebdavIfCondition>,
 }
@@ -262,7 +264,7 @@ pub fn parse_etag_match(value: &str) -> Option<WebdavEtagMatch> {
 /// Lists are all tagged or all untagged, as RFC 4918 §10.4.2 has them.
 pub fn parse_if(value: &str) -> Option<WebdavIf> {
     let mut lists = Vec::new();
-    let mut resource: Option<String> = None;
+    let mut resource: Option<Arc<str>> = None;
     let mut tagged: Option<bool> = None;
     let mut rest = value;
 
@@ -280,7 +282,7 @@ pub fn parse_if(value: &str) -> Option<WebdavIf> {
                 }
 
                 let end = rest.find('>')?;
-                resource = Some(rest[1..end].to_string());
+                resource = Some(rest[1..end].into());
                 tagged = Some(true);
                 rest = &rest[end + 1..];
 
@@ -494,6 +496,19 @@ mod tests {
                 Some("http://www.example.com/a"),
             ]
         );
+    }
+
+    #[test]
+    fn the_lists_of_a_resource_share_its_tag() {
+        let header = parse_if("<http://x/a> (<urn:1>) (<urn:2>) (<urn:3>)").unwrap();
+        let tags: Vec<_> = header
+            .lists
+            .iter()
+            .filter_map(|list| Some(list.resource.as_deref()?.as_ptr()))
+            .collect();
+
+        assert_eq!(3, tags.len());
+        assert!(tags.iter().all(|tag| *tag == tags[0]));
     }
 
     #[test]

@@ -17,6 +17,14 @@ A property SHALL be identified by a namespace (URI plus preferred prefix) and a 
 ### Requirement: DAV prefix
 The DAV namespace SHALL be emitted with the D prefix, never as the default namespace. Strict servers reject bodies mixing a prefixed CalDAV or CardDAV root with default-namespace DAV children.
 
+### Requirement: A resolved path keeps the origin of its base
+`resolve` SHALL return a URL of its base's origin whatever the path, the base itself when the join fails or leads elsewhere: a request carries the session's credential where its URL points. `resolve_href` SHALL yield nothing for an href that does not parse, nor for one whose path is opaque, such a path being possibly a URL of its own.
+
+#### Scenario: An href hiding a URL
+- GIVEN a principal answering the home set `x:http://other.example/steal/`
+- WHEN the home set is discovered
+- THEN the command fails for want of a home set, and no request goes to `other.example`
+
 ### Requirement: Property values
 A property set pair SHALL carry a WebdavPropValue, either text that is XML-escaped on the way out, or a raw markup fragment emitted verbatim. Raw exists for properties whose value is child elements rather than text, which escaping would destroy.
 

@@ -12,7 +12,7 @@ Resolving where a user's collections live, starting from the DAV context root an
 The crate SHALL discover the current user principal URL from the DAV context root via the current-user-principal property (RFC 5397), resolved against the URL the request ended at.
 
 ### Requirement: Home set resolution
-The per-protocol home set SHALL be discovered from the principal URL, calendar-home-set for CalDAV and addressbook-home-set for CardDAV, resolved against the URL the request ended at. Each SHALL yield nothing rather than fail when the multistatus carries no matching href. The property holds any number of hrefs (RFC 4791 section 6.2.1, RFC 6352 section 7.1.1): each SHALL be read as its own element, and the first non-empty one SHALL be the home set returned. A property holding no href element at all SHALL be read as its trimmed text, for the servers that write the path bare.
+The per-protocol home set SHALL be discovered from the principal URL, calendar-home-set for CalDAV and addressbook-home-set for CardDAV, resolved against the URL the request ended at. Each SHALL yield nothing rather than fail when the multistatus carries no matching href. The property holds any number of hrefs (RFC 4791 section 6.2.1, RFC 6352 section 7.1.1): each SHALL be read as its own element, and the first non-empty one SHALL be the home set returned. A property holding no href element at all SHALL be read as its trimmed text, for the servers that write the path bare. An href whose path is opaque SHALL be read as none (webdav-core, "A resolved path keeps the origin of its base").
 
 #### Scenario: A principal with two home sets
 - GIVEN a principal whose home set property names two hrefs

@@ -235,10 +235,11 @@ pub(crate) fn may_sync(reports: &BTreeMap<String, BTreeSet<String>>, collection:
 
 /// Whether `href` names a member of the collection at `collection`: its
 /// parent is the collection, segment by segment, every escape decoded. An
-/// href that is no reference is kept, as the listing named it.
+/// href that is no reference is kept, as the listing named it, one whose path
+/// is opaque never.
 fn is_member(collection: &Url, href: &str) -> bool {
     let Some(href) = resolve_href(collection, href) else {
-        return true;
+        return Url::parse(href).is_err();
     };
 
     let segments = |url: &Url| -> Vec<Vec<u8>> {
@@ -424,6 +425,35 @@ mod tests {
         let skipped =
             "CardDAV server listed /books/b/1.vcf outside /books/a/ in its listing, skipped";
         assert_eq!(warned(), [skipped]);
+    }
+
+    /// An href whose path is opaque, here a whole URL, is neither listed,
+    /// nor gone, nor in error: it names nothing of the collection.
+    #[test]
+    fn a_row_of_an_opaque_href_is_skipped() {
+        warned();
+        let mut session = session();
+        let rows = etag("x:http://other.example/1.vcf", "e1")
+            + &row("x:http://other.example/2.vcf", "404 Not Found")
+            + &row("x:http://other.example/3.vcf", "403 Forbidden")
+            + &etag("x:books/a/4.vcf", "e4");
+        let delta = multistatus(&(rows + &token("t2")));
+        let page = page(enumerate(
+            &mut session,
+            &[delta],
+            PimSyncListing::Delta(b"t1"),
+        ));
+        assert_eq!((page.items.len(), page.gone.len()), (0, 0));
+        assert_eq!(page.errored, []);
+        assert_eq!(page.checkpoint.as_deref(), Some(&b"t2"[..]));
+        assert_eq!(warned().len(), 4);
+    }
+
+    #[test]
+    fn an_href_that_is_no_reference_is_kept() {
+        let collection = Url::parse("http://dav.x/books/a/").unwrap();
+        assert!(is_member(&collection, "http://dav x/books/b/1.vcf"));
+        assert!(!is_member(&collection, "http://dav.x/books/b/1.vcf"));
     }
 
     #[test]

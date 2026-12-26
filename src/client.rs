@@ -1706,6 +1706,25 @@ mod tests {
         assert_eq!(run.connected.len(), 1);
     }
 
+    /// A home set whose href has an opaque path, here a whole URL, is none:
+    /// no request, hence no credential, goes where it points.
+    #[test]
+    fn a_home_set_of_an_opaque_href_is_none() {
+        let href = "x:http://evil.example/steal/";
+        let home = CALENDAR_HOME_XML.replace("/dav/calendars/", href);
+        assert_ne!(home, CALENDAR_HOME_XML);
+        let mut session = session();
+        let reads = [multistatus(PRINCIPAL_XML), multistatus(&home)];
+
+        let run = drive(session.calendar_home_discover(IO), &reads);
+        let err = run.output.unwrap_err();
+        assert!(
+            matches!(err, WebdavClientError::MissingCalendarHomeSet),
+            "{err:?}"
+        );
+        assert_eq!(run.connected.len(), 1);
+    }
+
     /// A coroutine the caller builds runs through the session as its
     /// commands do, with its base URL, credential and `User-Agent`.
     #[test]
