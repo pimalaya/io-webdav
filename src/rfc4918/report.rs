@@ -5,7 +5,8 @@
 //! Sends a `REPORT` against `path` with a caller-built query body (e.g. a
 //! CalDAV `calendar-query` from
 //! [`calendar_query_body`](crate::rfc4791::calendar::calendar_query_body)) and
-//! parses the response into `M`: a [`WebdavMultistatus`], or a
+//! parses the response into `M`: a
+//! [`WebdavMultistatus`](crate::rfc4918::WebdavMultistatus), or a
 //! [`WebdavMultistatusOf`] reading the properties into a serde type.
 //!
 //! [`WebdavMultistatusOf`]: crate::rfc4918::typed::WebdavMultistatusOf
@@ -13,116 +14,94 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "client")]
+//! # fn main() {
+//! use io_free::run::Run;
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
+//!     client::WebdavSession,
 //!     rfc4791::calendar::calendar_query_body,
-//!     rfc4918::{GETETAG, WebdavAuth, WebdavMultistatus, report::WebdavReport},
+//!     rfc4918::{GETETAG, WebdavMultistatus, report::webdav_report},
 //! };
-//! use url::Url;
+//! # use std::sync::Arc;
+//! # use io_free::app;
+//! # use io_net_std::view::NetView;
+//! # app! {
+//! #     net: io_net_std;
+//! #     env: io_env_std;
+//! # }
+//! # struct Config(Arc<NetView>);
+//! # impl AsRef<Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &Arc<NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(Arc::new(Default::default()));
+//! # let mut app = App::new(&config);
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
+//! let base_url = "https://dav.example.org/".parse().unwrap();
+//! let mut session = WebdavSession::new(base_url, None);
 //!
-//! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let body = calendar_query_body(&[GETETAG], "");
+//! let body = calendar_query_body(&[GETETAG], "VEVENT");
 //! let path = "/dav/calendars/personal/";
-//! let mut coroutine =
-//!     WebdavReport::<WebdavMultistatus>::new(&base_url, &auth, "io-webdav", path, 1, body);
-//! let mut arg = None;
+//! let report = app.run(|io| {
+//!     session.run(io, async |http, base, auth, ua| {
+//!         webdav_report::<WebdavMultistatus, _>(
+//!             http, base, auth, ua,
+//!             path, 1, body,
+//!         )
+//!         .await
+//!     })
+//! });
+//! let multistatus = report.unwrap();
 //!
-//! let multistatus = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(multistatus)) => break multistatus,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
-//!
-//! println!("{} entries", multistatus.responses.len());
+//! for response in &multistatus.responses {
+//!     println!("{}", response.href);
+//! }
+//! # }
+//! # #[cfg(not(feature = "client"))]
+//! # fn main() {}
 //! ```
-
-use core::marker::PhantomData;
 
 use alloc::vec::Vec;
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    rfc4918::{
-        WebdavAuth, WebdavMultistatus, WebdavMultistatusParse, body_text, has_element,
-        request::WebdavRequest,
-        send::{WebdavSendError, WebdavSendRaw},
-    },
+use crate::rfc4918::{
+    WebdavMultistatusParse, body_text, has_element,
+    request::WebdavRequest,
+    send::{WebdavSendError, webdav_send},
 };
 
-/// Coroutine that runs a `REPORT` and parses the multistatus body into `M`.
-#[derive(Debug)]
-pub struct WebdavReport<M = WebdavMultistatus> {
-    state: State,
-    multistatus: PhantomData<fn() -> M>,
-}
+/// Local name of the precondition refusing a report (RFC 3253 §3.6).
+const SUPPORTED_REPORT: &str = "supported-report";
 
-impl<M: WebdavMultistatusParse> WebdavReport<M> {
-    /// Builds a new `REPORT` coroutine against `path` with the given `Depth`
-    /// and query `body`.
-    pub fn new(
-        base_url: &Url,
-        auth: &WebdavAuth,
-        user_agent: &str,
-        path: &str,
-        depth: u8,
-        body: Vec<u8>,
-    ) -> Self {
-        let request = WebdavRequest::report(base_url, auth, user_agent, path)
-            .depth(depth)
-            .content_type_xml()
-            .body(body);
-        Self {
-            state: State::Send(WebdavSendRaw::new(request)),
-            multistatus: PhantomData,
-        }
-    }
-}
+/// Runs a `REPORT` against `path` with the given `Depth` and query `body`,
+/// and parses the multistatus body into `M`.
+///
+/// A refusal saying the server does not implement the report fails with
+/// [`WebdavSendError::UnsupportedReport`].
+pub async fn webdav_report<M: WebdavMultistatusParse, V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    path: &str,
+    depth: u8,
+    body: Vec<u8>,
+) -> Result<M, WebdavSendError> {
+    let request = WebdavRequest::report(base_url, http_auth, user_agent, path)
+        .depth(depth)
+        .content_type_xml()
+        .body(body);
 
-impl<M: WebdavMultistatusParse> WebdavCoroutine for WebdavReport<M> {
-    type Yield = WebdavYield;
-    type Return = Result<M, WebdavSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::Send(send) => {
-                let ok = match send.resume(arg) {
-                    WebdavCoroutineState::Yielded(yielded) => {
-                        return WebdavCoroutineState::Yielded(yielded);
-                    }
-                    WebdavCoroutineState::Complete(Err(err)) => {
-                        return WebdavCoroutineState::Complete(Err(unsupported_report(err)));
-                    }
-                    WebdavCoroutineState::Complete(Ok(ok)) => ok,
-                };
-
-                let xml = body_text(&ok.body);
-                trace!("received multistatus body {xml}");
-                WebdavCoroutineState::Complete(M::parse(&xml).map_err(Into::into))
-            }
-        }
-    }
+    let ok = webdav_send(io, request).await.map_err(unsupported_report)?;
+    let xml = body_text(&ok.body);
+    trace!("received multistatus body {xml}");
+    Ok(M::parse(&xml)?)
 }
 
 /// Turns a send failure saying the server does not implement the report into
@@ -145,12 +124,4 @@ fn unsupported_report(err: WebdavSendError) -> WebdavSendError {
     }
 
     WebdavSendError::HttpStatus { status, body }
-}
-
-/// Local name of the precondition refusing a report (RFC 3253 §3.6).
-const SUPPORTED_REPORT: &str = "supported-report";
-
-#[derive(Debug)]
-enum State {
-    Send(WebdavSendRaw),
 }

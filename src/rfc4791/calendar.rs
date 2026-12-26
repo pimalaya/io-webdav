@@ -27,74 +27,6 @@ use crate::rfc4918::{
     report_query_body,
 };
 
-/// A CalDAV calendar collection (RFC 4791 §4).
-#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
-pub struct CaldavCalendar {
-    /// Calendar identifier: the last non-empty path segment of the calendar
-    /// collection URL when the calendar is a direct child of the home set, the
-    /// URL's path otherwise, starting with a slash (see
-    /// [`collection_id`](crate::rfc4918::collection_id)).
-    pub id: String,
-    /// The `<href>` a listing served, percent-encoding kept: the key for a
-    /// store keeping the server's spelling, which [`id`](Self::id) may decode.
-    ///
-    /// A create addresses [`id`](Self::id) and ignores it.
-    #[serde(default)]
-    pub href: String,
-    /// Human-readable display name (DAV:displayname).
-    pub display_name: Option<String>,
-    /// Free-form description (RFC 4791 §6.2.1).
-    pub description: Option<String>,
-    /// Display color, expressed as a CSS hex string (RFC 7986 §5.9).
-    pub color: Option<String>,
-    /// Component types the calendar holds (RFC 4791 §5.2.3), e.g. `VEVENT`,
-    /// `VTODO`, `VJOURNAL`, empty when the server advertises no restriction and
-    /// therefore accepts any type.
-    ///
-    /// A server fixes this at creation time and refuses to change it
-    /// afterwards, so setting it only means something on create.
-    pub components: BTreeSet<String>,
-    /// Collection change tag (CalendarServer ctag extension), bumped on every
-    /// change to the calendar.
-    pub ctag: Option<String>,
-    /// Collection sync token (RFC 6578 §4), the checkpoint fed back to a
-    /// `sync-collection` REPORT.
-    pub sync_token: Option<String>,
-    /// Default time zone, expressed as a VTIMEZONE block (RFC 4791 §5.2.2).
-    pub tz: Option<String>,
-    /// Reports the server advertises for this collection (RFC 3253 §3.1.5),
-    /// e.g. `sync-collection`, `calendar-query`, `calendar-multiget`.
-    ///
-    /// RFC 6578 is an extension: a collection whose set holds no
-    /// `sync-collection` is enumerated with
-    /// [`WebdavSyncCollectionOptions::fallback`] instead, without paying a
-    /// failed REPORT first.
-    ///
-    /// [`WebdavSyncCollectionOptions::fallback`]: crate::rfc6578::sync_collection::WebdavSyncCollectionOptions::fallback
-    pub supported_reports: BTreeSet<String>,
-}
-
-/// A partial update over a [`CaldavCalendar`]'s properties.
-///
-/// Each property is doubly optional, which a flat [`CaldavCalendar`] cannot
-/// express: [`None`] leaves the property alone, `Some(None)` removes it
-/// (`DAV:remove`, RFC 4918 §9.2) and `Some(Some(value))` sets it (`DAV:set`).
-/// The component set is left out: a server fixes it at creation time.
-#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
-pub struct CaldavCalendarPatch {
-    /// Identifier of the calendar to patch, as [`CaldavCalendar::id`] carries
-    /// it.
-    pub id: String,
-    /// New human-readable display name (DAV:displayname).
-    pub display_name: Option<Option<String>>,
-    /// New free-form description (RFC 4791 §5.2.1).
-    pub description: Option<Option<String>>,
-    /// New display color, as a CSS hex string (RFC 7986 §5.9).
-    pub color: Option<Option<String>>,
-    /// New default time zone, as a VTIMEZONE block (RFC 4791 §5.2.2).
-    pub tz: Option<Option<String>>,
-}
-
 /// CalDAV namespace (RFC 4791 §4).
 pub const CALDAV: WebdavNamespace = WebdavNamespace {
     uri: "urn:ietf:params:xml:ns:caldav",
@@ -180,6 +112,74 @@ pub const LIST_PROPS: &[WebdavProperty] = &[
     SUPPORTED_REPORT_SET,
     CALENDAR_TIMEZONE,
 ];
+
+/// A CalDAV calendar collection (RFC 4791 §4).
+#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
+pub struct CaldavCalendar {
+    /// Calendar identifier: the last non-empty path segment of the calendar
+    /// collection URL when the calendar is a direct child of the home set, the
+    /// URL's path otherwise, starting with a slash (see
+    /// [`collection_id`](crate::rfc4918::collection_id)).
+    pub id: String,
+    /// The `<href>` a listing served, percent-encoding kept: the key for a
+    /// store keeping the server's spelling, which [`id`](Self::id) may decode.
+    ///
+    /// A create addresses [`id`](Self::id) and ignores it.
+    #[serde(default)]
+    pub href: String,
+    /// Human-readable display name (DAV:displayname).
+    pub display_name: Option<String>,
+    /// Free-form description (RFC 4791 §6.2.1).
+    pub description: Option<String>,
+    /// Display color, expressed as a CSS hex string (RFC 7986 §5.9).
+    pub color: Option<String>,
+    /// Component types the calendar holds (RFC 4791 §5.2.3), e.g. `VEVENT`,
+    /// `VTODO`, `VJOURNAL`, empty when the server advertises no restriction and
+    /// therefore accepts any type.
+    ///
+    /// A server fixes this at creation time and refuses to change it
+    /// afterwards, so setting it only means something on create.
+    pub components: BTreeSet<String>,
+    /// Collection change tag (CalendarServer ctag extension), bumped on every
+    /// change to the calendar.
+    pub ctag: Option<String>,
+    /// Collection sync token (RFC 6578 §4), the checkpoint fed back to a
+    /// `sync-collection` REPORT.
+    pub sync_token: Option<String>,
+    /// Default time zone, expressed as a VTIMEZONE block (RFC 4791 §5.2.2).
+    pub tz: Option<String>,
+    /// Reports the server advertises for this collection (RFC 3253 §3.1.5),
+    /// e.g. `sync-collection`, `calendar-query`, `calendar-multiget`.
+    ///
+    /// RFC 6578 is an extension: a collection whose set holds no
+    /// `sync-collection` is enumerated with
+    /// [`WebdavSyncCollectionOptions::fallback`] instead, without paying a
+    /// failed REPORT first.
+    ///
+    /// [`WebdavSyncCollectionOptions::fallback`]: crate::rfc6578::sync_collection::WebdavSyncCollectionOptions::fallback
+    pub supported_reports: BTreeSet<String>,
+}
+
+/// A partial update over a [`CaldavCalendar`]'s properties.
+///
+/// Each property is doubly optional, which a flat [`CaldavCalendar`] cannot
+/// express: [`None`] leaves the property alone, `Some(None)` removes it
+/// (`DAV:remove`, RFC 4918 §9.2) and `Some(Some(value))` sets it (`DAV:set`).
+/// The component set is left out: a server fixes it at creation time.
+#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
+pub struct CaldavCalendarPatch {
+    /// Identifier of the calendar to patch, as [`CaldavCalendar::id`] carries
+    /// it.
+    pub id: String,
+    /// New human-readable display name (DAV:displayname).
+    pub display_name: Option<Option<String>>,
+    /// New free-form description (RFC 4791 §5.2.1).
+    pub description: Option<Option<String>>,
+    /// New display color, as a CSS hex string (RFC 7986 §5.9).
+    pub color: Option<Option<String>>,
+    /// New default time zone, as a VTIMEZONE block (RFC 4791 §5.2.2).
+    pub tz: Option<Option<String>>,
+}
 
 /// Joins a home-set path with a calendar id into a collection path (trailing
 /// slash included); an id starting with a slash is the path itself (see
@@ -274,4 +274,77 @@ pub fn calendar_query_body(props: &[WebdavProperty], comp_filter: &str) -> Vec<u
         "<C:filter><C:comp-filter name=\"VCALENDAR\">{comp_filter}</C:comp-filter></C:filter>"
     );
     report_query_body(CALENDAR_QUERY, &[CALDAV], props, &filter)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{string::ToString, vec};
+
+    use crate::{rfc4791::calendar::*, rfc4918::GETETAG};
+
+    #[test]
+    fn property_set_keeps_only_the_present_fields() {
+        let calendar = CaldavCalendar {
+            id: "personal".into(),
+            display_name: Some("Personal".into()),
+            color: Some("#ff0000".into()),
+            description: Some("Main calendar".into()),
+            ..Default::default()
+        };
+        let set = property_set(&calendar);
+        assert_eq!(set.len(), 3);
+        assert_eq!(set[0], (DISPLAYNAME, WebdavPropValue::Text("Personal")));
+
+        assert!(property_set(&CaldavCalendar::default()).is_empty());
+    }
+
+    #[test]
+    fn property_set_carries_the_time_zone_and_the_component_set() {
+        // NOTE: both are read back by a listing, so both have to be writable,
+        // or a calendar cannot be round-tripped through create.
+        let calendar = CaldavCalendar {
+            id: "personal".into(),
+            components: ["VEVENT".to_string(), "VTODO".to_string()].into(),
+            tz: Some("BEGIN:VTIMEZONE\r\nEND:VTIMEZONE".into()),
+            ..Default::default()
+        };
+        let body = mkcalendar_body(&property_set(&calendar));
+        let xml = core::str::from_utf8(&body).unwrap();
+        assert!(xml.contains("<C:calendar-timezone>BEGIN:VTIMEZONE"));
+        // NOTE: the component set is markup, not text: escaping it would leave
+        // the server with a property whose value is a literal string.
+        assert!(xml.contains(
+        "<C:supported-calendar-component-set><C:comp name=\"VEVENT\"/><C:comp name=\"VTODO\"/></C:supported-calendar-component-set>"
+    ));
+    }
+
+    #[test]
+    fn mkcalendar_body_roots_at_the_caldav_element() {
+        let body = mkcalendar_body(&[(DISPLAYNAME, WebdavPropValue::Text("Work"))]);
+        let xml = core::str::from_utf8(&body).unwrap();
+        assert!(xml.contains("<C:mkcalendar"));
+        assert!(xml.contains("<D:displayname>Work</D:displayname>"));
+    }
+
+    #[test]
+    fn calendar_query_body_nests_the_component_filter() {
+        let body = calendar_query_body(&[GETETAG], "<C:comp-filter name=\"VEVENT\" />");
+        let xml = core::str::from_utf8(&body).unwrap();
+        assert!(xml.contains(
+        "<C:filter><C:comp-filter name=\"VCALENDAR\"><C:comp-filter name=\"VEVENT\" /></C:comp-filter></C:filter>"
+    ));
+    }
+
+    #[test]
+    fn calendar_multiget_body_lists_escaped_hrefs() {
+        let hrefs = vec![
+            "/dav/calendars/personal/event-1.ics".to_string(),
+            "/dav/calendars/personal/a&b.ics".to_string(),
+        ];
+        let body = calendar_multiget_body(&hrefs, &[GETETAG]);
+        let xml = core::str::from_utf8(&body).unwrap();
+        assert!(xml.contains("<C:calendar-multiget"));
+        assert!(xml.contains("<D:href>/dav/calendars/personal/event-1.ics</D:href>"));
+        assert!(xml.contains("<D:href>/dav/calendars/personal/a&amp;b.ics</D:href>"));
+    }
 }

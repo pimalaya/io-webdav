@@ -6,105 +6,78 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "client")]
+//! # fn main() {
+//! use io_free::run::Run;
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4791::calendar::{CaldavCalendar, create::CaldavCalendarCreate},
-//!     rfc4918::WebdavAuth,
+//!     client::WebdavSession,
+//!     rfc4791::calendar::{CaldavCalendar, create::caldav_calendar_create},
 //! };
-//! use url::Url;
+//! # use std::sync::Arc;
+//! # use io_free::app;
+//! # use io_net_std::view::NetView;
+//! # app! {
+//! #     net: io_net_std;
+//! #     env: io_env_std;
+//! # }
+//! # struct Config(Arc<NetView>);
+//! # impl AsRef<Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &Arc<NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(Arc::new(Default::default()));
+//! # let mut app = App::new(&config);
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
+//! let base_url = "https://dav.example.org/".parse().unwrap();
+//! let mut session = WebdavSession::new(base_url, None);
 //!
-//! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
 //! let calendar = CaldavCalendar {
-//!     id: "personal".into(),
-//!     display_name: Some("Personal".into()),
+//!     id: "work".into(),
 //!     ..Default::default()
 //! };
-//! let mut coroutine =
-//!     CaldavCalendarCreate::new(&base_url, &auth, "io-webdav", "/dav/calendars/", &calendar);
-//! let mut arg = None;
 //!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(_)) => break,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! }
+//! let home = "/dav/calendars/alice/";
+//! let create = app.run(|io| {
+//!     session.run(io, async |http, base, auth, ua| {
+//!         caldav_calendar_create(http, base, auth, ua, home, &calendar).await
+//!     })
+//! });
+//! create.unwrap();
+//! # }
+//! # #[cfg(not(feature = "client"))]
+//! # fn main() {}
 //! ```
 
-use log::trace;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
+use secrecy::SecretString;
 use url::Url;
 
 use crate::{
-    coroutine::*,
     rfc4791::calendar::{CaldavCalendar, join_path, mkcalendar_body, property_set},
     rfc4918::{
-        WebdavAuth,
         request::WebdavRequest,
-        send::{WebdavSendError, WebdavSendRaw},
+        send::{WebdavSendError, webdav_send},
     },
-    webdav_try,
 };
 
-/// Coroutine that creates a calendar collection.
-#[derive(Debug)]
-pub struct CaldavCalendarCreate {
-    state: State,
-}
+/// Creates a calendar collection at `home_set_path` joined with
+/// `calendar.id`.
+pub async fn caldav_calendar_create<V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    home_set_path: &str,
+    calendar: &CaldavCalendar,
+) -> Result<(), WebdavSendError> {
+    let path = join_path(home_set_path, &calendar.id);
+    let set = property_set(calendar);
+    let request = WebdavRequest::new(base_url, http_auth, user_agent, "MKCALENDAR", &path)
+        .content_type_xml()
+        .body(mkcalendar_body(&set));
 
-impl CaldavCalendarCreate {
-    /// Builds a new `create-calendar` coroutine targeting `home_set_path`
-    /// joined with `calendar.id`.
-    pub fn new(
-        base_url: &Url,
-        auth: &WebdavAuth,
-        user_agent: &str,
-        home_set_path: &str,
-        calendar: &CaldavCalendar,
-    ) -> Self {
-        let path = join_path(home_set_path, &calendar.id);
-        let set = property_set(calendar);
-        let request = WebdavRequest::new(base_url, auth, user_agent, "MKCALENDAR", &path)
-            .content_type_xml()
-            .body(mkcalendar_body(&set));
-        Self {
-            state: State::Send(WebdavSendRaw::new(request)),
-        }
-    }
-}
-
-impl WebdavCoroutine for CaldavCalendarCreate {
-    type Yield = WebdavYield;
-    type Return = Result<(), WebdavSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::Send(send) => {
-                webdav_try!(send, arg);
-                WebdavCoroutineState::Complete(Ok(()))
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    Send(WebdavSendRaw),
+    webdav_send(io, request).await?;
+    Ok(())
 }

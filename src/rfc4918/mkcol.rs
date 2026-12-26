@@ -9,97 +9,73 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "client")]
+//! # fn main() {
+//! use io_free::run::Run;
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4918::{DISPLAYNAME, WebdavPropValue, WebdavAuth, mkcol::WebdavMkcol},
+//!     client::WebdavSession,
+//!     rfc4918::{DISPLAYNAME, WebdavPropValue, mkcol::webdav_mkcol},
 //! };
-//! use url::Url;
+//! # use std::sync::Arc;
+//! # use io_free::app;
+//! # use io_net_std::view::NetView;
+//! # app! {
+//! #     net: io_net_std;
+//! #     env: io_env_std;
+//! # }
+//! # struct Config(Arc<NetView>);
+//! # impl AsRef<Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &Arc<NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(Arc::new(Default::default()));
+//! # let mut app = App::new(&config);
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
+//! let base_url = "https://dav.example.org/".parse().unwrap();
+//! let mut session = WebdavSession::new(base_url, None);
 //!
-//! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let set = [(DISPLAYNAME, WebdavPropValue::Text("New"))];
-//! let mut coroutine = WebdavMkcol::new(&base_url, &auth, "io-webdav", "/dav/collection/", &[], &set);
-//! let mut arg = None;
-//!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(())) => break,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! }
+//! let set = [(DISPLAYNAME, WebdavPropValue::Text("Notes"))];
+//! let mkcol = app.run(|io| {
+//!     session.run(io, async |http, base, auth, ua| {
+//!         webdav_mkcol(http, base, auth, ua, "/dav/notes/", &[], &set).await
+//!     })
+//! });
+//! mkcol.unwrap();
+//! # }
+//! # #[cfg(not(feature = "client"))]
+//! # fn main() {}
 //! ```
 
-use log::trace;
+use alloc::vec::Vec;
+
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
+use secrecy::SecretString;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    rfc4918::{
-        WebdavAuth, WebdavPropValue, WebdavProperty, mkcol_body,
-        request::WebdavRequest,
-        send::{WebdavSendError, WebdavSendRaw},
-    },
-    webdav_try,
+use crate::rfc4918::{
+    WebdavPropValue, WebdavProperty, mkcol_body,
+    request::WebdavRequest,
+    send::{WebdavSendError, webdav_send},
 };
 
-/// Coroutine that runs an extended `MKCOL`.
-#[derive(Debug)]
-pub struct WebdavMkcol {
-    state: State,
-}
+/// Runs an extended `MKCOL` creating a collection at `path` with the given
+/// extra `resource_types` and property values.
+pub async fn webdav_mkcol<V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    path: &str,
+    resource_types: &[WebdavProperty],
+    set: &[(WebdavProperty, WebdavPropValue<'_>)],
+) -> Result<(), WebdavSendError> {
+    let body: Vec<u8> = mkcol_body(resource_types, set);
+    let request = WebdavRequest::mkcol(base_url, http_auth, user_agent, path)
+        .content_type_xml()
+        .body(body);
 
-impl WebdavMkcol {
-    /// Builds a new `MKCOL` coroutine creating a collection at `path` with the
-    /// given extra `resource_types` and property values.
-    pub fn new(
-        base_url: &Url,
-        auth: &WebdavAuth,
-        user_agent: &str,
-        path: &str,
-        resource_types: &[WebdavProperty],
-        set: &[(WebdavProperty, WebdavPropValue<'_>)],
-    ) -> Self {
-        let request = WebdavRequest::mkcol(base_url, auth, user_agent, path)
-            .content_type_xml()
-            .body(mkcol_body(resource_types, set));
-        Self {
-            state: State::Send(WebdavSendRaw::new(request)),
-        }
-    }
-}
-
-impl WebdavCoroutine for WebdavMkcol {
-    type Yield = WebdavYield;
-    type Return = Result<(), WebdavSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::Send(send) => {
-                webdav_try!(send, arg);
-                WebdavCoroutineState::Complete(Ok(()))
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    Send(WebdavSendRaw),
+    webdav_send(io, request).await?;
+    Ok(())
 }

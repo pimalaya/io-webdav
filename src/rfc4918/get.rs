@@ -8,86 +8,66 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "client")]
+//! # fn main() {
+//! use io_free::run::Run;
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4918::{WebdavAuth, get::WebdavGet},
+//!     client::WebdavSession,
+//!     rfc4918::get::webdav_get,
 //! };
-//! use url::Url;
+//! # use std::sync::Arc;
+//! # use io_free::app;
+//! # use io_net_std::view::NetView;
+//! # app! {
+//! #     net: io_net_std;
+//! #     env: io_env_std;
+//! # }
+//! # struct Config(Arc<NetView>);
+//! # impl AsRef<Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &Arc<NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(Arc::new(Default::default()));
+//! # let mut app = App::new(&config);
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
+//! let base_url = "https://dav.example.org/".parse().unwrap();
+//! let mut session = WebdavSession::new(base_url, None);
 //!
-//! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let mut coroutine = WebdavGet::new(&base_url, &auth, "io-webdav", "/dav/calendars/personal/event-1.ics");
-//! let mut arg = None;
-//!
-//! let ok = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(ok)) => break ok,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
+//! let path = "/dav/calendars/personal/event-1.ics";
+//! let coroutine = app.run(|io| {
+//!     session.run(io, async |http, base, auth, ua| {
+//!         webdav_get(http, base, auth, ua, path).await
+//!     })
+//! });
+//! let ok = coroutine.unwrap();
 //!
 //! println!("{} bytes", ok.body.len());
+//! # }
+//! # #[cfg(not(feature = "client"))]
+//! # fn main() {}
 //! ```
 
 use alloc::vec::Vec;
 
-use log::trace;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
+use secrecy::SecretString;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    rfc4918::{
-        WebdavAuth,
-        request::WebdavRequest,
-        send::{WebdavSendError, WebdavSendOk, WebdavSendRaw},
-    },
+use crate::rfc4918::{
+    request::WebdavRequest,
+    send::{WebdavSendError, WebdavSendOk, webdav_send},
 };
 
-/// Coroutine that runs a `GET`.
-#[derive(Debug)]
-pub struct WebdavGet {
-    state: State,
-}
-
-impl WebdavGet {
-    /// Builds a new `GET` coroutine.
-    pub fn new(base_url: &Url, auth: &WebdavAuth, user_agent: &str, path: &str) -> Self {
-        let request = WebdavRequest::get(base_url, auth, user_agent, path).body(Vec::new());
-        Self {
-            state: State::Send(WebdavSendRaw::new(request)),
-        }
-    }
-}
-
-impl WebdavCoroutine for WebdavGet {
-    type Yield = WebdavYield;
-    type Return = Result<WebdavSendOk<Vec<u8>>, WebdavSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::Send(send) => send.resume(arg),
-        }
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    Send(WebdavSendRaw),
+/// Runs a `GET` against `path`, relative to `base_url`.
+pub async fn webdav_get<V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    path: &str,
+) -> Result<WebdavSendOk<Vec<u8>>, WebdavSendError> {
+    let request = WebdavRequest::get(base_url, http_auth, user_agent, path).body(Vec::new());
+    webdav_send(io, request).await
 }

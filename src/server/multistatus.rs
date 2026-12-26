@@ -43,89 +43,6 @@ pub struct WebdavMultistatusBody {
     pub sync_token: Option<String>,
 }
 
-/// A `DAV:response` (RFC 4918 §14.24).
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct WebdavResponseBody {
-    /// The resource href, percent-encoded as it is served.
-    pub href: String,
-    /// A response-level status, which replaces the propstats.
-    pub status: Option<u16>,
-    /// The properties, grouped by status.
-    pub propstats: Vec<WebdavPropstatBody>,
-    /// The condition the request failed on for this resource.
-    pub error: Option<WebdavPrecondition>,
-    /// The `DAV:responsedescription`.
-    pub description: Option<String>,
-}
-
-/// A `DAV:propstat` (RFC 4918 §14.22).
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct WebdavPropstatBody {
-    /// The status every property shares.
-    pub status: u16,
-    /// The properties.
-    pub props: Vec<WebdavPropBody>,
-    /// The condition the properties failed on.
-    pub error: Option<WebdavPrecondition>,
-}
-
-/// A property of a propstat.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WebdavPropBody {
-    /// The property name.
-    pub name: WebdavPropName,
-    /// The value.
-    pub content: WebdavPropContent,
-}
-
-/// The value of a written property.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum WebdavPropContent {
-    /// No value: the name of a `propname` answer or of a failed property.
-    Empty,
-    /// Text, escaped on the way out, a carriage return as `&#13;` so an
-    /// iCalendar or vCard keeps its CRLF line ends.
-    Text(String),
-    /// One `DAV:href`, such as `current-user-principal`.
-    Href(String),
-    /// Several `DAV:href`s, such as a home set.
-    Hrefs(Vec<String>),
-    /// A raw XML fragment written inside the property element; its
-    /// prefixes are those of [`NAMESPACE_DECLS`] or declared by itself.
-    Xml(String),
-    /// A whole element written in place of the property element, such as
-    /// the [`xml`](crate::server::body::WebdavPropElement::xml) of a dead
-    /// property.
-    Element(String),
-    /// The elements of a `DAV:resourcetype`, such as `DAV:collection`.
-    ResourceType(Vec<WebdavProperty>),
-    /// The component names of a `C:supported-calendar-component-set`.
-    Components(Vec<String>),
-    /// The media types of a `C:supported-calendar-data`.
-    CalendarDataTypes(Vec<WebdavDataType>),
-    /// The media types of a `CR:supported-address-data`.
-    AddressDataTypes(Vec<WebdavDataType>),
-    /// The privileges of a `DAV:current-user-privilege-set`, such as
-    /// `DAV:read` (RFC 3744 §5.4).
-    Privileges(Vec<WebdavProperty>),
-    /// The reports of a `DAV:supported-report-set`, such as
-    /// `C:calendar-query`.
-    Reports(Vec<WebdavProperty>),
-    /// The locks of a `DAV:lockdiscovery`.
-    Locks(Vec<WebdavActiveLock>),
-    /// The write lock scopes of a `DAV:supportedlock`.
-    LockScopes(Vec<WebdavLockScope>),
-}
-
-/// A media type a collection accepts (RFC 4791 §9.6, RFC 6352 §10.4).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WebdavDataType {
-    /// The media type, such as `text/vcard`.
-    pub content_type: String,
-    /// Its version, such as `4.0`.
-    pub version: String,
-}
-
 impl WebdavMultistatusBody {
     /// Writes the body.
     pub fn to_xml(&self) -> String {
@@ -150,6 +67,21 @@ impl WebdavMultistatusBody {
         xml.push_str("</D:multistatus>");
         xml
     }
+}
+
+/// A `DAV:response` (RFC 4918 §14.24).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WebdavResponseBody {
+    /// The resource href, percent-encoded as it is served.
+    pub href: String,
+    /// A response-level status, which replaces the propstats.
+    pub status: Option<u16>,
+    /// The properties, grouped by status.
+    pub propstats: Vec<WebdavPropstatBody>,
+    /// The condition the request failed on for this resource.
+    pub error: Option<WebdavPrecondition>,
+    /// The `DAV:responsedescription`.
+    pub description: Option<String>,
 }
 
 impl WebdavResponseBody {
@@ -193,6 +125,17 @@ impl WebdavResponseBody {
     }
 }
 
+/// A `DAV:propstat` (RFC 4918 §14.22).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WebdavPropstatBody {
+    /// The status every property shares.
+    pub status: u16,
+    /// The properties.
+    pub props: Vec<WebdavPropBody>,
+    /// The condition the properties failed on.
+    pub error: Option<WebdavPrecondition>,
+}
+
 impl WebdavPropstatBody {
     fn write(&self, xml: &mut String) {
         xml.push_str("<D:propstat><D:prop>");
@@ -209,6 +152,15 @@ impl WebdavPropstatBody {
 
         xml.push_str("</D:propstat>");
     }
+}
+
+/// A property of a propstat.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WebdavPropBody {
+    /// The property name.
+    pub name: WebdavPropName,
+    /// The value.
+    pub content: WebdavPropContent,
 }
 
 impl WebdavPropBody {
@@ -288,6 +240,54 @@ impl WebdavPropBody {
 
         xml.push_str(&format!("</{close}>"));
     }
+}
+
+/// The value of a written property.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WebdavPropContent {
+    /// No value: the name of a `propname` answer or of a failed property.
+    Empty,
+    /// Text, escaped on the way out, a carriage return as `&#13;` so an
+    /// iCalendar or vCard keeps its CRLF line ends.
+    Text(String),
+    /// One `DAV:href`, such as `current-user-principal`.
+    Href(String),
+    /// Several `DAV:href`s, such as a home set.
+    Hrefs(Vec<String>),
+    /// A raw XML fragment written inside the property element; its
+    /// prefixes are those of [`NAMESPACE_DECLS`] or declared by itself.
+    Xml(String),
+    /// A whole element written in place of the property element, such as
+    /// the [`xml`](crate::server::body::WebdavPropElement::xml) of a dead
+    /// property.
+    Element(String),
+    /// The elements of a `DAV:resourcetype`, such as `DAV:collection`.
+    ResourceType(Vec<WebdavProperty>),
+    /// The component names of a `C:supported-calendar-component-set`.
+    Components(Vec<String>),
+    /// The media types of a `C:supported-calendar-data`.
+    CalendarDataTypes(Vec<WebdavDataType>),
+    /// The media types of a `CR:supported-address-data`.
+    AddressDataTypes(Vec<WebdavDataType>),
+    /// The privileges of a `DAV:current-user-privilege-set`, such as
+    /// `DAV:read` (RFC 3744 §5.4).
+    Privileges(Vec<WebdavProperty>),
+    /// The reports of a `DAV:supported-report-set`, such as
+    /// `C:calendar-query`.
+    Reports(Vec<WebdavProperty>),
+    /// The locks of a `DAV:lockdiscovery`.
+    Locks(Vec<WebdavActiveLock>),
+    /// The write lock scopes of a `DAV:supportedlock`.
+    LockScopes(Vec<WebdavLockScope>),
+}
+
+/// A media type a collection accepts (RFC 4791 §9.6, RFC 6352 §10.4).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WebdavDataType {
+    /// The media type, such as `text/vcard`.
+    pub content_type: String,
+    /// Its version, such as `4.0`.
+    pub version: String,
 }
 
 /// The prefix [`NAMESPACE_DECLS`] binds `uri` to.

@@ -23,15 +23,6 @@ pub struct CarddavFilter {
     pub props: Vec<CarddavPropFilter>,
 }
 
-impl Default for CarddavFilter {
-    fn default() -> Self {
-        Self {
-            test: CarddavFilterTest::AllOf,
-            props: Vec::new(),
-        }
-    }
-}
-
 impl CarddavFilter {
     /// Serialises the filter, CardDAV elements under the `C` prefix.
     pub fn to_xml(&self) -> String {
@@ -41,6 +32,15 @@ impl CarddavFilter {
         }
         xml.push_str("</C:filter>");
         xml
+    }
+}
+
+impl Default for CarddavFilter {
+    fn default() -> Self {
+        Self {
+            test: CarddavFilterTest::AllOf,
+            props: Vec::new(),
+        }
     }
 }
 

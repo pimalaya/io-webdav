@@ -9,58 +9,59 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "client")]
+//! # fn main() {
+//! use io_free::run::Run;
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4918::WebdavAuth,
-//!     rfc6352::card::list::{CarddavCardList, CarddavCardListOptions},
+//!     client::WebdavSession,
+//!     rfc6352::card::list::carddav_card_list,
 //! };
-//! use url::Url;
+//! # use std::sync::Arc;
+//! # use io_free::app;
+//! # use io_net_std::view::NetView;
+//! # app! {
+//! #     net: io_net_std;
+//! #     env: io_env_std;
+//! # }
+//! # struct Config(Arc<NetView>);
+//! # impl AsRef<Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &Arc<NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(Arc::new(Default::default()));
+//! # let mut app = App::new(&config);
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
+//! let base_url = "https://dav.example.org/".parse().unwrap();
+//! let mut session = WebdavSession::new(base_url, None);
 //!
-//! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let path = "/dav/addressbooks/contacts/";
-//! let opts = CarddavCardListOptions::default();
-//! let mut coroutine = CarddavCardList::new(&base_url, &auth, "io-webdav", path, &opts);
-//! let mut arg = None;
-//!
-//! let ok = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(ok)) => break ok,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
-//!
-//! println!("{} cards", ok.cards.len());
+//! let addressbook = "/dav/addressbooks/alice/family/";
+//! let opts = Default::default();
+//! let list = app.run(|io| {
+//!     session.run(io, async |http, base, auth, ua| {
+//!         carddav_card_list(http, base, auth, ua, addressbook, &opts).await
+//!     })
+//! });
+//! println!("{} cards", list.unwrap().cards.len());
+//! # }
+//! # #[cfg(not(feature = "client"))]
+//! # fn main() {}
 //! ```
 
 use core::num::NonZeroU32;
 
 use alloc::{collections::BTreeSet, vec::Vec};
 
-use log::{debug, trace};
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
+use log::debug;
+use secrecy::SecretString;
 use url::Url;
 
 use crate::{
-    coroutine::*,
     rfc4918::{
-        WebdavAuth, has_element,
-        report::WebdavReport,
+        has_element,
+        report::webdav_report,
         send::WebdavSendError,
         typed::{WebdavMultistatusOf, WebdavUnreadableEntry},
     },
@@ -71,7 +72,14 @@ use crate::{
     },
 };
 
-/// Options for [`CarddavCardList::new`].
+/// Local name of the precondition refusing a property, parameter or match
+/// type (RFC 6352 §8.6).
+const SUPPORTED_FILTER: &str = "supported-filter";
+
+/// Local name of the precondition refusing a collation (RFC 6352 §8.6).
+const SUPPORTED_COLLATION: &str = "supported-collation";
+
+/// Options for [`carddav_card_list`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CarddavCardListOptions {
     /// The query filter, matching every card by default.
@@ -80,7 +88,7 @@ pub struct CarddavCardListOptions {
     pub limit: Option<NonZeroU32>,
 }
 
-/// Successful terminal output of [`CarddavCardList`].
+/// Successful terminal output of [`carddav_card_list`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CarddavCardListOk {
     /// The matching cards.
@@ -95,74 +103,55 @@ pub struct CarddavCardListOk {
     pub unreadable: Vec<WebdavUnreadableEntry>,
 }
 
-/// Coroutine that lists cards inside an addressbook via REPORT
-/// `addressbook-query`.
-#[derive(Debug)]
-pub struct CarddavCardList {
-    state: State,
-}
+/// Lists the cards inside the addressbook `addressbook_path` matching
+/// `opts`, with a REPORT `addressbook-query`.
+///
+/// A refusal saying the server cannot evaluate the filter fails with
+/// [`WebdavSendError::UnsupportedFilter`].
+pub async fn carddav_card_list<V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    addressbook_path: &str,
+    opts: &CarddavCardListOptions,
+) -> Result<CarddavCardListOk, WebdavSendError> {
+    let body = addressbook_query_body(CARD_PROPS, &opts.filter, opts.limit);
+    let report = webdav_report(
+        io,
+        base_url,
+        http_auth,
+        user_agent,
+        addressbook_path,
+        1,
+        body,
+    );
+    let multistatus: WebdavMultistatusOf<CarddavCardProps> =
+        report.await.map_err(unsupported_filter)?;
 
-impl CarddavCardList {
-    /// Builds a new `list-cards` coroutine.
-    pub fn new(
-        base_url: &Url,
-        auth: &WebdavAuth,
-        user_agent: &str,
-        addressbook_path: &str,
-        opts: &CarddavCardListOptions,
-    ) -> Self {
-        let body = addressbook_query_body(CARD_PROPS, &opts.filter, opts.limit);
-        let report = WebdavReport::new(base_url, auth, user_agent, addressbook_path, 1, body);
-        Self {
-            state: State::WebdavReport(report),
-        }
-    }
-}
+    let truncated = multistatus
+        .responses
+        .iter()
+        .any(|entry| entry.status == Some(507));
 
-impl WebdavCoroutine for CarddavCardList {
-    type Yield = WebdavYield;
-    type Return = Result<CarddavCardListOk, WebdavSendError>;
+    let mut cards = BTreeSet::new();
+    let mut unreadable = Vec::new();
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::WebdavReport(report) => {
-                let multistatus = match report.resume(arg) {
-                    WebdavCoroutineState::Yielded(yielded) => {
-                        return WebdavCoroutineState::Yielded(yielded);
-                    }
-                    WebdavCoroutineState::Complete(Err(err)) => {
-                        return WebdavCoroutineState::Complete(Err(unsupported_filter(err)));
-                    }
-                    WebdavCoroutineState::Complete(Ok(multistatus)) => multistatus,
-                };
-
-                let truncated = multistatus
-                    .responses
-                    .iter()
-                    .any(|entry| entry.status == Some(507));
-
-                let mut cards = BTreeSet::new();
-                let mut unreadable = Vec::new();
-
-                for response in multistatus.responses {
-                    match card_from_response(response) {
-                        Some(Ok(card)) => {
-                            cards.insert(card);
-                        }
-                        Some(Err(entry)) => unreadable.push(entry),
-                        None => {}
-                    }
-                }
-
-                WebdavCoroutineState::Complete(Ok(CarddavCardListOk {
-                    cards,
-                    truncated,
-                    unreadable,
-                }))
+    for response in multistatus.responses {
+        match card_from_response(response) {
+            Some(Ok(card)) => {
+                cards.insert(card);
             }
+            Some(Err(entry)) => unreadable.push(entry),
+            None => {}
         }
     }
+
+    Ok(CarddavCardListOk {
+        cards,
+        truncated,
+        unreadable,
+    })
 }
 
 /// Turns a send failure saying the server cannot evaluate the filter into
@@ -181,16 +170,4 @@ fn unsupported_filter(err: WebdavSendError) -> WebdavSendError {
     }
 
     WebdavSendError::HttpStatus { status, body }
-}
-
-/// Local name of the precondition refusing a property, parameter or match
-/// type (RFC 6352 §8.6).
-const SUPPORTED_FILTER: &str = "supported-filter";
-
-/// Local name of the precondition refusing a collation (RFC 6352 §8.6).
-const SUPPORTED_COLLATION: &str = "supported-collation";
-
-#[derive(Debug)]
-enum State {
-    WebdavReport(WebdavReport<WebdavMultistatusOf<CarddavCardProps>>),
 }

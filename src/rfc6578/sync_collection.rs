@@ -28,81 +28,78 @@
 //! traded for a full listing is not a trade a library makes behind its
 //! consumer's back, and [`supported_reports`] tells which one the server has.
 //!
-//! [`supported_reports`]: crate::rfc4918::WebdavResponseEntry::supported_reports
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "client")]
+//! # fn main() {
+//! use io_free::run::Run;
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4918::{GETETAG, WebdavAuth},
-//!     rfc6578::sync_collection::WebdavSyncCollection,
+//!     client::WebdavSession,
+//!     rfc4918::GETETAG,
+//!     rfc6578::sync_collection::webdav_sync_collection,
 //! };
-//! use url::Url;
+//! # use std::sync::Arc;
+//! # use io_free::app;
+//! # use io_net_std::view::NetView;
+//! # app! {
+//! #     net: io_net_std;
+//! #     env: io_env_std;
+//! # }
+//! # struct Config(Arc<NetView>);
+//! # impl AsRef<Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &Arc<NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(Arc::new(Default::default()));
+//! # let mut app = App::new(&config);
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
+//! let base_url = "https://dav.example.org/".parse().unwrap();
+//! let mut session = WebdavSession::new(base_url, None);
 //!
-//! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let mut coroutine = WebdavSyncCollection::new(
-//!     &base_url,
-//!     &auth,
-//!     "io-webdav",
-//!     "/dav/addressbooks/contacts/",
-//!     None,
-//!     &[GETETAG],
-//!     Default::default(),
-//! );
-//! let mut arg = None;
+//! let path = "/dav/calendars/alice/work/";
+//! let opts = Default::default();
+//! let sync = app.run(|io| {
+//!     session.run(io, async |http, base, auth, ua| {
+//!         webdav_sync_collection(
+//!             http, base, auth, ua,
+//!             path, None, &[GETETAG], opts,
+//!         )
+//!         .await
+//!     })
+//! });
+//! let delta = sync.unwrap();
 //!
-//! let delta = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(delta)) => break delta,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
-//!
-//! println!("{} changed, {} vanished", delta.changed.len(), delta.vanished.len());
+//! println!("{} changed", delta.changed.len());
+//! println!("next token {:?}", delta.sync_token);
+//! # }
+//! # #[cfg(not(feature = "client"))]
+//! # fn main() {}
 //! ```
+//!
+//! [`supported_reports`]: crate::rfc4918::WebdavResponseEntry::supported_reports
 
-use alloc::{
-    format,
-    string::{String, ToString},
-    vec,
-    vec::Vec,
-};
+use core::fmt;
 
+use alloc::{format, string::String, vec, vec::Vec};
+
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc3986::redact::HttpUrlLog};
 use log::trace;
-use thiserror::Error;
+use secrecy::SecretString;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    rfc4918::{
-        DAV, WebdavAuth, WebdavEtagProps, WebdavProperty, XML_DECL, escape_text, has_element,
-        href_path, prop_block,
-        propfind::WebdavPropfind,
-        report::WebdavReport,
-        same_path,
-        send::WebdavSendError,
-        typed::{WebdavMultistatusOf, WebdavUnreadableEntry},
-        unquoted_etag, xmlns_decls,
-    },
-    webdav_try,
+use crate::rfc4918::{
+    DAV, WebdavEtagProps, WebdavProperty, XML_DECL, escape_text, has_element, href_path,
+    prop_block,
+    propfind::webdav_propfind,
+    report::webdav_report,
+    same_path,
+    send::WebdavSendError,
+    typed::{WebdavMultistatusOf, WebdavUnreadableEntry},
+    unquoted_etag, xmlns_decls,
 };
 
 /// `DAV:sync-collection` REPORT root (RFC 6578 §6.1), the name a collection
@@ -112,6 +109,51 @@ pub const SYNC_COLLECTION: WebdavProperty = WebdavProperty {
     ns: DAV,
     local: "sync-collection",
 };
+
+/// Local name of the precondition refusing a sync token (RFC 6578 §3.2).
+const VALID_SYNC_TOKEN: &str = "valid-sync-token";
+
+/// Failure causes during a collection enumeration.
+#[derive(Debug)]
+pub enum WebdavSyncCollectionError {
+    /// The server rejected the sync token; a full enumeration is needed.
+    InvalidSyncToken,
+    /// The server does not implement the report at all (RFC 3253 §3.6); the
+    /// [`fallback`](WebdavSyncCollectionOptions::fallback) enumerates it
+    /// anyway.
+    UnsupportedReport,
+    /// The underlying WebDAV send failed.
+    Send(WebdavSendError),
+}
+
+impl fmt::Display for WebdavSyncCollectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSyncToken => {
+                f.write_str("WebDAV server rejected the sync token; run a full enumeration")
+            }
+            Self::UnsupportedReport => f.write_str(
+                "WebDAV server does not implement `sync-collection`; enumerate with the fallback",
+            ),
+            Self::Send(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl core::error::Error for WebdavSyncCollectionError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Send(err) => core::error::Error::source(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<WebdavSendError> for WebdavSyncCollectionError {
+    fn from(err: WebdavSendError) -> Self {
+        Self::Send(err)
+    }
+}
 
 /// Delta returned by a `sync-collection` REPORT.
 #[derive(Clone, Debug, Default)]
@@ -145,23 +187,7 @@ pub struct WebdavSyncChange {
     pub etag: Option<String>,
 }
 
-/// Failure causes during a collection enumeration.
-#[derive(Debug, Error)]
-pub enum WebdavSyncCollectionError {
-    /// The server rejected the sync token; a full enumeration is needed.
-    #[error("WebDAV server rejected the sync token; run a full enumeration")]
-    InvalidSyncToken,
-    /// The server does not implement the report at all (RFC 3253 §3.6); the
-    /// [`fallback`](WebdavSyncCollectionOptions::fallback) enumerates it
-    /// anyway.
-    #[error("WebDAV server does not implement `sync-collection`; enumerate with the fallback")]
-    UnsupportedReport,
-    /// The underlying WebDAV send failed.
-    #[error(transparent)]
-    Send(#[from] WebdavSendError),
-}
-
-/// Options for [`WebdavSyncCollection::new`].
+/// Options for [`webdav_sync_collection`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct WebdavSyncCollectionOptions {
     /// When `true`, skip the `sync-collection` REPORT and enumerate the
@@ -176,93 +202,49 @@ pub struct WebdavSyncCollectionOptions {
     pub fallback: bool,
 }
 
-/// Coroutine that enumerates a collection through a `sync-collection` REPORT
+/// Enumerates the collection at `path` through a `sync-collection` REPORT
 /// (RFC 6578 §3.2) or, on
 /// [`fallback`](WebdavSyncCollectionOptions::fallback), a `PROPFIND` at
-/// Depth 1, returning the parsed [`WebdavSyncDelta`] either way.
-#[derive(Debug)]
-pub struct WebdavSyncCollection {
-    state: State,
-    /// The collection path, without a trailing slash, so its own self-entry can
-    /// be told apart from member resources.
-    collection: String,
-}
+/// Depth 1, requesting `props` on each member and taking [`None`] as
+/// `sync_token` for an initial sync, and returns the parsed
+/// [`WebdavSyncDelta`] either way.
+///
+/// The REPORT pins its `Depth` to 0 as RFC 6578 §3.3 requires, the scope
+/// riding the sync-level element instead; the `PROPFIND` fallback takes
+/// Depth 1, where its members live, and ignores `sync_token`.
+#[allow(clippy::too_many_arguments)]
+pub async fn webdav_sync_collection<V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    path: &str,
+    sync_token: Option<&str>,
+    props: &[WebdavProperty],
+    opts: WebdavSyncCollectionOptions,
+) -> Result<WebdavSyncDelta, WebdavSyncCollectionError> {
+    let multistatus: WebdavMultistatusOf<WebdavEtagProps> = if opts.fallback {
+        trace!("using WebDAV PROPFIND enumeration fallback");
+        webdav_propfind(io, base_url, http_auth, user_agent, path, 1, props).await?
+    } else {
+        let body = sync_collection_body(sync_token, props);
+        let report = webdav_report(io, base_url, http_auth, user_agent, path, 0, body);
 
-impl WebdavSyncCollection {
-    /// Builds a new enumeration coroutine against the collection at `path`,
-    /// requesting `props` on each member and taking [`None`] as `sync_token`
-    /// for an initial sync.
-    ///
-    /// The REPORT pins its `Depth` to 0 as RFC 6578 §3.3 requires, the scope
-    /// riding the sync-level element instead; the `PROPFIND` fallback takes
-    /// Depth 1, where its members live, and ignores `sync_token`.
-    pub fn new(
-        base_url: &Url,
-        auth: &WebdavAuth,
-        user_agent: &str,
-        path: &str,
-        sync_token: Option<&str>,
-        props: &[WebdavProperty],
-        opts: WebdavSyncCollectionOptions,
-    ) -> Self {
-        let state = if opts.fallback {
-            trace!("using WebDAV PROPFIND enumeration fallback");
-            State::WebdavPropfind(WebdavPropfind::new(
-                base_url, auth, user_agent, path, 1, props,
-            ))
-        } else {
-            let body = sync_collection_body(sync_token, props);
-            State::WebdavReport(WebdavReport::new(base_url, auth, user_agent, path, 0, body))
-        };
-
-        Self {
-            state,
-            collection: path.trim_end_matches('/').to_string(),
-        }
-    }
-}
-
-impl WebdavCoroutine for WebdavSyncCollection {
-    type Yield = WebdavYield;
-    type Return = Result<WebdavSyncDelta, WebdavSyncCollectionError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::WebdavReport(report) => {
-                let multistatus = match report.resume(arg) {
-                    WebdavCoroutineState::Yielded(yielded) => {
-                        return WebdavCoroutineState::Yielded(yielded);
-                    }
-                    WebdavCoroutineState::Complete(Err(WebdavSendError::HttpStatus {
-                        body,
-                        ..
-                    })) if has_element(&body, &[VALID_SYNC_TOKEN]) => {
-                        let err = WebdavSyncCollectionError::InvalidSyncToken;
-                        return WebdavCoroutineState::Complete(Err(err));
-                    }
-                    WebdavCoroutineState::Complete(Err(WebdavSendError::UnsupportedReport {
-                        ..
-                    })) => {
-                        let err = WebdavSyncCollectionError::UnsupportedReport;
-                        return WebdavCoroutineState::Complete(Err(err));
-                    }
-                    WebdavCoroutineState::Complete(Err(err)) => {
-                        return WebdavCoroutineState::Complete(Err(err.into()));
-                    }
-                    WebdavCoroutineState::Complete(Ok(multistatus)) => multistatus,
-                };
-
-                let delta = from_multistatus(multistatus, &self.collection);
-                WebdavCoroutineState::Complete(Ok(delta))
+        match report.await {
+            Ok(multistatus) => multistatus,
+            Err(WebdavSendError::HttpStatus { body, .. })
+                if has_element(&body, &[VALID_SYNC_TOKEN]) =>
+            {
+                return Err(WebdavSyncCollectionError::InvalidSyncToken);
             }
-            State::WebdavPropfind(propfind) => {
-                let multistatus = webdav_try!(propfind, arg);
-                let delta = from_multistatus(multistatus, &self.collection);
-                WebdavCoroutineState::Complete(Ok(delta))
+            Err(WebdavSendError::UnsupportedReport { .. }) => {
+                return Err(WebdavSyncCollectionError::UnsupportedReport);
             }
+            Err(err) => return Err(err.into()),
         }
-    }
+    };
+
+    Ok(from_multistatus(multistatus, path))
 }
 
 /// Builds a `sync-collection` REPORT body (RFC 6578 §6.1): the request token
@@ -294,7 +276,11 @@ pub fn sync_collection_body(sync_token: Option<&str>, props: &[WebdavProperty]) 
 /// the member exists and changed, only its version is unknown.
 ///
 /// `collection` is the request-target path, against which the collection's own
-/// self-entry is recognised and dropped rather than taken for a member.
+/// self-entry is recognised and dropped rather than taken for a member: some
+/// servers (iCloud) echo the collection itself in the sync report, and a
+/// PROPFIND always answers with it, neither being a member resource; either
+/// would otherwise enter the spine as a bogus member named after the
+/// collection.
 fn from_multistatus(
     multistatus: WebdavMultistatusOf<WebdavEtagProps>,
     collection: &str,
@@ -310,21 +296,23 @@ fn from_multistatus(
         match entry.status {
             Some(404) => delta.vanished.push(entry.href),
             Some(507) => delta.truncated = true,
-            // NOTE: some servers (iCloud) echo the collection itself in the
-            // sync report, and a PROPFIND always answers with it, neither being
-            // a member resource; either would otherwise enter the spine as a
-            // bogus member named after the collection.
             _ if same_path(href_path(&entry.href).trim_end_matches('/'), collection) => {
-                trace!("skip enumeration self-entry {}", entry.href);
+                trace!("skip enumeration self-entry {}", HttpUrlLog(&entry.href));
             }
             Some(status) if status / 100 != 2 => {
                 let id = entry.id().into_owned();
                 if id.is_empty() {
-                    trace!("skip enumeration row {} naming no member", entry.href);
+                    trace!(
+                        "skip enumeration row {} naming no member",
+                        HttpUrlLog(&entry.href)
+                    );
                     continue;
                 }
 
-                trace!("enumeration row {} unreadable: {status}", entry.href);
+                trace!(
+                    "enumeration row {} unreadable: {status}",
+                    HttpUrlLog(&entry.href)
+                );
                 delta.unreadable.push(WebdavUnreadableEntry {
                     id,
                     href: entry.href,
@@ -343,15 +331,6 @@ fn from_multistatus(
     }
 
     delta
-}
-
-/// Local name of the precondition refusing a sync token (RFC 6578 §3.2).
-const VALID_SYNC_TOKEN: &str = "valid-sync-token";
-
-#[derive(Debug)]
-enum State {
-    WebdavReport(WebdavReport<WebdavMultistatusOf<WebdavEtagProps>>),
-    WebdavPropfind(WebdavPropfind<WebdavMultistatusOf<WebdavEtagProps>>),
 }
 
 #[cfg(test)]

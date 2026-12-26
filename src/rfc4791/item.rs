@@ -40,8 +40,12 @@ use crate::{
     },
 };
 
+/// Properties requested when listing or batch-fetching item bodies.
+#[cfg(feature = "client")]
+pub(crate) const ITEM_PROPS: &[WebdavProperty] = &[GETETAG, CALENDAR_DATA];
+
 /// Item reference (id plus ETag, no body) returned by
-/// [`CaldavItemEnum`](crate::rfc4791::item::enumerate::CaldavItemEnum).
+/// [`caldav_item_enum`](crate::rfc4791::item::enumerate::caldav_item_enum).
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CaldavItemRef {
     /// Resource id: the last path segment of the item href, read as
@@ -56,7 +60,7 @@ pub struct CaldavItemRef {
 }
 
 /// Raw calendar item entry returned by
-/// [`CaldavItemList`](crate::rfc4791::item::list::CaldavItemList).
+/// [`caldav_item_list`](crate::rfc4791::item::list::caldav_item_list).
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CaldavItemEntry {
     /// Resource id: the last path segment of the item's href (see
@@ -69,10 +73,6 @@ pub struct CaldavItemEntry {
     /// Raw iCalendar bytes: the whole text of `calendar-data`, untrimmed.
     pub data: Vec<u8>,
 }
-
-/// Properties requested when listing or batch-fetching item bodies.
-#[cfg(feature = "client")]
-pub(crate) const ITEM_PROPS: &[WebdavProperty] = &[GETETAG, CALENDAR_DATA];
 
 /// Joins a calendar collection path with an item resource id into the item
 /// resource path. io-webdav never adds nor strips an extension.
@@ -144,4 +144,34 @@ pub(crate) fn item_from_response(
         etag: unquoted_etag(response.props.getetag),
         data: data.into_bytes(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::rfc4791::item::*;
+
+    #[test]
+    fn item_join_path_keeps_the_resource_name_verbatim() {
+        assert_eq!(
+            join_path("/dav/calendars/personal/", "/event-1.ics"),
+            "/dav/calendars/personal/event-1.ics"
+        );
+        assert_eq!(
+            join_path("/dav/calendars/personal", "event-1"),
+            "/dav/calendars/personal/event-1"
+        );
+    }
+
+    #[test]
+    fn item_join_path_percent_encodes_what_a_segment_cannot_hold() {
+        for (id, path) in [
+            ("My Event.ics", "/dav/cal/My%20Event.ics"),
+            ("My%20Event.ics", "/dav/cal/My%20Event.ics"),
+            ("/a b.ics", "/dav/cal/a%20b.ics"),
+            ("sub/x?y.ics", "/dav/cal/sub/x%3Fy.ics"),
+            ("a%40b+c;d.ics", "/dav/cal/a%40b+c;d.ics"),
+        ] {
+            assert_eq!(join_path("/dav/cal/", id), path, "{id:?}");
+        }
+    }
 }

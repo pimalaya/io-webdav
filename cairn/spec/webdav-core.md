@@ -17,6 +17,14 @@ A property SHALL be identified by a namespace (URI plus preferred prefix) and a 
 ### Requirement: DAV prefix
 The DAV namespace SHALL be emitted with the D prefix, never as the default namespace. Strict servers reject bodies mixing a prefixed CalDAV or CardDAV root with default-namespace DAV children.
 
+### Requirement: A resolved path keeps the origin of its base
+`resolve` SHALL return a URL of its base's origin whatever the path, the base itself when the join fails or leads elsewhere: a request carries the session's credential where its URL points. `resolve_href` SHALL yield nothing for an href that does not parse, nor for one whose path is opaque, such a path being possibly a URL of its own.
+
+#### Scenario: An href hiding a URL
+- GIVEN a principal answering the home set `x:http://other.example/steal/`
+- WHEN the home set is discovered
+- THEN the command fails for want of a home set, and no request goes to `other.example`
+
 ### Requirement: Property values
 A property set pair SHALL carry a WebdavPropValue, either text that is XML-escaped on the way out, or a raw markup fragment emitted verbatim. Raw exists for properties whose value is child elements rather than text, which escaping would destroy.
 
@@ -174,7 +182,18 @@ A request whose header value carries a control character, a byte below 0x20 or 0
 - THEN the coroutine fails naming If-Match and no byte is written
 
 ### Requirement: Unexpected redirect
-A send that follows no redirect SHALL fail on a 3xx with an error carrying the resolved target URL, whether the connection can be kept alive and whether the target is same-origin, so the caller can reconnect there.
+A send that follows no redirect SHALL fail on a redirect (a 301, 302, 303, 307 or 308 whose `Location` resolves) with an error carrying the resolved target URL, so the caller can retry there; any other 3xx SHALL fail with the status error.
 
 ### Requirement: Authentication
-The crate SHALL support no authentication, HTTP Basic (RFC 7617) and HTTP Bearer (RFC 6750), reusing the io-http credential types. Coroutines SHALL never observe the credential directly, only the pre-formatted header value.
+The crate SHALL take the credential as the whole `Authorization` header value, a `SecretString`, or none to send no `Authorization`: io-http's `HttpAuthBasic` (RFC 7617) and `HttpAuthBearer` (RFC 6750) build it. Coroutines SHALL never observe the credential otherwise than as that header value.
+
+### Requirement: No request body in the logs
+A request body SHALL never be logged, at any level. A response body is traced whole at trace level: the multistatus a `PROPFIND`, a `PROPPATCH` or a `REPORT` answers, the calendar and address data a `REPORT` returns included. The crate docs SHALL say both.
+
+### Requirement: An error message says its own level once
+Every error SHALL be written by hand, with its own `Display` and `Error`, and no derive crate. A `Display` SHALL never print the error it wraps, which `source()` alone returns, so that a chain walked through `source()` says each level once; a variant holding only a cause opaque to the caller (a status and its summarised body) MAY print it. A transparent variant (the `Multistatus` variants of `WebdavSendError` and `WebdavFollowRedirectsError`, the `Send` variant of `WebdavSyncCollectionError`, and the variants of `WebdavClientError` wrapping another error) SHALL show its inner error's message and hand on its inner error's source.
+
+#### Scenario: A connection that could not open
+- GIVEN a host failing a request with io-http's `HttpSendError::Connect`
+- WHEN the client error of that request is walked through `source()`
+- THEN it reads "WebDAV send failed", then "HTTP send failed: cannot connect", then the network error, no level repeating another

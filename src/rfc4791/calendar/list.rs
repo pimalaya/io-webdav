@@ -7,103 +7,93 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "client")]
+//! # fn main() {
+//! use io_free::run::Run;
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4791::calendar::list::CaldavCalendarList,
-//!     rfc4918::WebdavAuth,
+//!     client::WebdavSession,
+//!     rfc4791::calendar::list::caldav_calendar_list,
 //! };
-//! use url::Url;
+//! # use std::sync::Arc;
+//! # use io_free::app;
+//! # use io_net_std::view::NetView;
+//! # app! {
+//! #     net: io_net_std;
+//! #     env: io_env_std;
+//! # }
+//! # struct Config(Arc<NetView>);
+//! # impl AsRef<Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &Arc<NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(Arc::new(Default::default()));
+//! # let mut app = App::new(&config);
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
+//! let base_url = "https://dav.example.org/".parse().unwrap();
+//! let mut session = WebdavSession::new(base_url, None);
 //!
-//! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let mut coroutine = CaldavCalendarList::new(&base_url, &auth, "io-webdav", "/dav/calendars/");
-//! let mut arg = None;
+//! let home = "/dav/calendars/alice/";
+//! let coroutine = app.run(|io| {
+//!     session.run(io, async |http, base, auth, ua| {
+//!         caldav_calendar_list(http, base, auth, ua, home).await
+//!     })
+//! });
+//! let calendars = coroutine.unwrap();
 //!
-//! let calendars = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(calendars)) => break calendars,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
-//!
-//! println!("{} calendars", calendars.len());
+//! for calendar in calendars {
+//!     println!("{}: {:?}", calendar.id, calendar.display_name);
+//! }
+//! # }
+//! # #[cfg(not(feature = "client"))]
+//! # fn main() {}
 //! ```
 
-use alloc::{
-    collections::BTreeSet,
-    string::{String, ToString},
-    vec::Vec,
-};
+use alloc::{collections::BTreeSet, string::String, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc3986::redact::HttpUrlLog};
 use log::trace;
+use secrecy::SecretString;
 use serde::Deserialize;
 use url::Url;
 
 use crate::{
-    coroutine::*,
     rfc4791::calendar::{CALENDAR, CaldavCalendar, LIST_PROPS},
     rfc4918::{
-        WebdavAuth, WebdavChildNames, WebdavReportSet, collection_id, non_empty,
-        propfind::WebdavPropfind,
+        WebdavChildNames, WebdavReportSet, collection_id, non_empty,
+        propfind::webdav_propfind,
         send::WebdavSendError,
         typed::{WebdavMultistatusOf, WebdavResponseOf},
     },
-    webdav_try,
 };
 
-/// Coroutine that lists calendars under `home_set_path`.
-#[derive(Debug)]
-pub struct CaldavCalendarList {
-    home_set_path: String,
-    state: State,
-}
+/// Lists the calendars under `home_set_path`.
+pub async fn caldav_calendar_list<V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    home_set_path: &str,
+) -> Result<BTreeSet<CaldavCalendar>, WebdavSendError> {
+    let multistatus: WebdavMultistatusOf<CalendarProps> = webdav_propfind(
+        io,
+        base_url,
+        http_auth,
+        user_agent,
+        home_set_path,
+        1,
+        LIST_PROPS,
+    )
+    .await?;
 
-impl CaldavCalendarList {
-    /// Builds a new `list-calendars` coroutine.
-    pub fn new(base_url: &Url, auth: &WebdavAuth, user_agent: &str, home_set_path: &str) -> Self {
-        let propfind =
-            WebdavPropfind::new(base_url, auth, user_agent, home_set_path, 1, LIST_PROPS);
-        Self {
-            home_set_path: home_set_path.to_string(),
-            state: State::WebdavPropfind(propfind),
-        }
-    }
-}
+    let calendars = multistatus
+        .responses
+        .into_iter()
+        .filter_map(|response| from_response(response, home_set_path))
+        .collect();
 
-impl WebdavCoroutine for CaldavCalendarList {
-    type Yield = WebdavYield;
-    type Return = Result<BTreeSet<CaldavCalendar>, WebdavSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::WebdavPropfind(propfind) => {
-                let multistatus = webdav_try!(propfind, arg);
-                let calendars = multistatus
-                    .responses
-                    .into_iter()
-                    .filter_map(|response| from_response(response, &self.home_set_path))
-                    .collect();
-                WebdavCoroutineState::Complete(Ok(calendars))
-            }
-        }
-    }
+    Ok(calendars)
 }
 
 /// The properties of [`LIST_PROPS`], as a typed multistatus reads them.
@@ -147,7 +137,7 @@ fn from_response(
         .resourcetype
         .is_some_and(|types| types.0.contains_key(CALENDAR.local))
     {
-        trace!("skip non-calendar response {}", response.href);
+        trace!("skip non-calendar response {}", HttpUrlLog(&response.href));
         return None;
     }
 
@@ -176,9 +166,4 @@ fn from_response(
             .map(WebdavReportSet::reports)
             .unwrap_or_default(),
     })
-}
-
-#[derive(Debug)]
-enum State {
-    WebdavPropfind(WebdavPropfind<WebdavMultistatusOf<CalendarProps>>),
 }

@@ -1,100 +1,89 @@
 //! # Send
 //!
-//! Base coroutine every higher-level WebDAV coroutine delegates to: runs an
-//! HTTP/1.1 exchange and returns the raw response body, which higher layers
+//! The exchange every WebDAV coroutine runs: [`webdav_send`] asks io-http's
+//! `HttpSend` once and returns the raw response body, which higher layers
 //! either parse as a multistatus or keep as-is.
 //!
-//! All I/O is hoisted: the coroutine yields [`WebdavYield`] and the caller owns
-//! the stream work. A 3xx surfaces as [`WebdavSendError::UnexpectedRedirect`];
-//! redirect-aware coroutines use [`crate::rfc4918::follow_redirects`] instead.
+//! A redirect, a 301, 302, 303, 307 or 308 whose `Location` resolves (io-http's
+//! `HttpRedirect`), fails with [`WebdavSendError::UnexpectedRedirect`]: a
+//! WebDAV request follows no redirect. The discovery coroutines run
+//! [`webdav_follow_redirects`] instead, which asks the host to decide one.
+//! Any other 3xx (a 300, a 304, a 305, a `Location` or not) is no redirect
+//! and fails with [`WebdavSendError::HttpStatus`].
+//!
+//! [`webdav_follow_redirects`]: crate::rfc4918::follow_redirects::webdav_follow_redirects
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "client")]
+//! # fn main() {
+//! use io_free::run::Run;
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4918::{WebdavAuth, request::WebdavRequest, send::WebdavSendRaw},
+//!     client::WebdavSession,
+//!     rfc4918::{request::WebdavRequest, send::webdav_send},
 //! };
-//! use url::Url;
+//! # use std::sync::Arc;
+//! # use io_free::app;
+//! # use io_net_std::view::NetView;
+//! # app! {
+//! #     net: io_net_std;
+//! #     env: io_env_std;
+//! # }
+//! # struct Config(Arc<NetView>);
+//! # impl AsRef<Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &Arc<NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(Arc::new(Default::default()));
+//! # let mut app = App::new(&config);
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
+//! let base_url = "https://dav.example.org/".parse().unwrap();
+//! let mut session = WebdavSession::new(base_url, None);
 //!
-//! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let request = WebdavRequest::get(&base_url, &auth, "io-webdav", "/dav/file.txt").body(Vec::new());
-//! let mut coroutine = WebdavSendRaw::new(request);
-//! let mut arg = None;
+//! let path = "/dav/file.txt";
+//! let ok = app.run(|io| {
+//!     session.run(io, async |http, base, auth, ua| {
+//!         let request = WebdavRequest::get(base, auth, ua, path);
+//!         webdav_send(http, request.body(Vec::new())).await
+//!     })
+//! });
 //!
-//! let ok = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(ok)) => break ok,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
-//!
-//! println!("{} bytes, keep-alive: {}", ok.body.len(), ok.keep_alive);
+//! println!("{} bytes", ok.unwrap().body.len());
+//! # }
+//! # #[cfg(not(feature = "client"))]
+//! # fn main() {}
 //! ```
 
-use core::mem;
+use core::{fmt, mem};
 
 use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
 
+use io_free::{io::Io, vocab::Yields};
 use io_http::{
-    coroutine::*,
-    rfc9110::{
-        request::HttpRequest,
-        response::HttpResponse,
-        send::{HttpSendOutput, HttpSendYield},
-    },
-    rfc9112::send::{Http11Send, Http11SendError},
+    coroutine::{HttpSend, HttpSendError, HttpSendParams, http_send},
+    rfc3986::redact::HttpUrlLog,
+    rfc9110::{request::HttpRequest, response::HttpResponse, send::HttpRedirect},
 };
-use log::trace;
-use thiserror::Error;
+use log::{debug, trace};
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    rfc4918::{
-        WebdavMemberFailure, WebdavMultistatusParseError, body_text, parse_multistatus, summarized,
-    },
+use crate::rfc4918::{
+    WebdavMemberFailure, WebdavMultistatusParseError, body_text, parse_multistatus, summarized,
 };
 
-/// Successful terminal output of a WebDAV send coroutine.
-#[derive(Debug)]
-pub struct WebdavSendOk<T> {
-    /// The HTTP response head (status line and headers), its body moved to
-    /// [`body`](Self::body).
-    pub response: HttpResponse,
-    /// Whether the server allows reusing the connection.
-    pub keep_alive: bool,
-    /// The coroutine-specific parsed body.
-    pub body: T,
-}
-
 /// Failure causes during a WebDAV send.
-#[derive(Debug, Error)]
+///
+/// Its [`Debug`](fmt::Debug) shows the URL of an unexpected redirect as its
+/// [`Display`](fmt::Display) does, through io-http's [`HttpUrlLog`].
 pub enum WebdavSendError {
     /// The server returned a non-2xx HTTP status. The body is kept verbatim for
     /// callers inspecting it, but renders as a
     /// [summary](crate::rfc4918::summarize_body).
-    #[error("WebDAV server returned HTTP {status}{}", summarized(body))]
     HttpStatus {
         /// The non-2xx status the server answered with.
         status: u16,
@@ -103,13 +92,10 @@ pub enum WebdavSendError {
     },
     /// The server does not implement the requested report, as opposed to
     /// refusing this particular request. Raised by
-    /// [`WebdavReport`](crate::rfc4918::report::WebdavReport) alone, a report
-    /// being the only request that can be unimplemented while the resource
-    /// exists; the consumer enumerates another way rather than giving up.
-    #[error(
-        "WebDAV server does not implement the report (HTTP {status}){}",
-        summarized(body)
-    )]
+    /// [`webdav_report`](crate::rfc4918::report::webdav_report) alone, a
+    /// report being the only request that can be unimplemented while the
+    /// resource exists; the consumer enumerates another way rather than
+    /// giving up.
     UnsupportedReport {
         /// The status the server wrapped the refusal in.
         status: u16,
@@ -123,10 +109,6 @@ pub enum WebdavSendError {
     /// that carry a `UID`; one variant serves both flavours, the caller
     /// knowing which one it called. The consumer fixes the source, this layer
     /// neither retries nor renames.
-    #[error(
-        "WebDAV collection already holds a resource with the same UID (HTTP {status}){}",
-        summarized(body)
-    )]
     DuplicateUid {
         /// The status the server wrapped the refusal in.
         status: u16,
@@ -137,127 +119,172 @@ pub enum WebdavSendError {
     /// match type it does not support (`supported-filter`), or a collation it
     /// does not know (`supported-collation`), both RFC 6352 §8.6. Raised by
     /// the card list coroutine, the one sending a caller's filter.
-    #[error(
-        "WebDAV server does not support the query filter (HTTP {status}){}",
-        summarized(body)
-    )]
     UnsupportedFilter {
         /// The status the server wrapped the refusal in.
         status: u16,
         /// The response body, verbatim.
         body: String,
     },
-    /// The server returned a redirect where none was expected.
-    #[error("WebDAV server returned unexpected redirect to {url}")]
-    UnexpectedRedirect {
-        /// Resolved redirect target, from the `Location` header.
-        url: Url,
-        /// Whether the server will keep the connection open.
-        keep_alive: bool,
-        /// Whether the redirect stays on the same scheme, host and port.
-        same_origin: bool,
-    },
+    /// The server answered with a redirect, to this URL, where none was
+    /// expected.
+    UnexpectedRedirect(Url),
     /// The server answered a `DELETE`, `COPY` or `MOVE` with a 207 naming the
     /// members it failed on (RFC 4918 §9.6.1, §9.8.5, §9.9.4).
-    #[error("WebDAV server failed on {}", joined(.0))]
     MemberFailures(Vec<WebdavMemberFailure>),
     /// The value of the named request header carries a control character,
     /// which could end its line; nothing was sent.
-    #[error("WebDAV request header {0} carries a control character")]
     InvalidHeader(String),
     /// The multistatus body could not be parsed.
-    #[error(transparent)]
-    Multistatus(#[from] WebdavMultistatusParseError),
-    /// The underlying HTTP/1.1 send failed.
-    #[error(transparent)]
-    Send(#[from] Http11SendError),
+    Multistatus(WebdavMultistatusParseError),
+    /// The HTTP exchange failed.
+    Send(HttpSendError),
 }
 
-/// I/O-free coroutine sending a WebDAV request and returning the response body
-/// as raw bytes.
-#[derive(Debug)]
-pub struct WebdavSendRaw {
-    state: State,
-}
-
-impl WebdavSendRaw {
-    /// Builds a new coroutine from a request already carrying its body bytes
-    /// (see [`request`](crate::rfc4918::request)).
-    ///
-    /// A request whose header value carries a control character is never
-    /// sent: the coroutine completes with [`WebdavSendError::InvalidHeader`].
-    pub fn new(request: HttpRequest) -> Self {
-        let state = match invalid_header(&request) {
-            Some(name) => State::Reject(name.to_string()),
-            None => State::Send(Http11Send::new(request)),
-        };
-
-        Self { state }
-    }
-}
-
-impl WebdavCoroutine for WebdavSendRaw {
-    type Yield = WebdavYield;
-    type Return = Result<WebdavSendOk<Vec<u8>>, WebdavSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::Send(send) => {
-                let out = match send.resume(arg) {
-                    HttpCoroutineState::Yielded(HttpSendYield::WantsRead) => {
-                        return WebdavCoroutineState::Yielded(WebdavYield::WantsRead);
-                    }
-                    HttpCoroutineState::Yielded(HttpSendYield::WantsWrite(bytes)) => {
-                        return WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes));
-                    }
-                    HttpCoroutineState::Yielded(HttpSendYield::WantsRedirect {
-                        url,
-                        keep_alive,
-                        same_origin,
-                        ..
-                    }) => {
-                        let err = WebdavSendError::UnexpectedRedirect {
-                            url,
-                            keep_alive,
-                            same_origin,
-                        };
-                        return WebdavCoroutineState::Complete(Err(err));
-                    }
-                    HttpCoroutineState::Complete(Err(err)) => {
-                        return WebdavCoroutineState::Complete(Err(err.into()));
-                    }
-                    HttpCoroutineState::Complete(Ok(out)) => out,
-                };
-
-                let HttpSendOutput {
-                    mut response,
-                    keep_alive,
-                    ..
-                } = out;
-
-                if !response.status.is_success() {
-                    let body = String::from_utf8_lossy(&response.body).into_owned();
-                    let err = WebdavSendError::HttpStatus {
-                        status: *response.status,
-                        body,
-                    };
-                    return WebdavCoroutineState::Complete(Err(err));
-                }
-
-                let body = mem::take(&mut response.body);
-                WebdavCoroutineState::Complete(Ok(WebdavSendOk {
-                    response,
-                    keep_alive,
-                    body,
-                }))
+impl fmt::Debug for WebdavSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HttpStatus { status, body } => status_debug(f, "HttpStatus", *status, body),
+            Self::UnsupportedReport { status, body } => {
+                status_debug(f, "UnsupportedReport", *status, body)
             }
-            State::Reject(name) => {
-                let err = WebdavSendError::InvalidHeader(mem::take(name));
-                WebdavCoroutineState::Complete(Err(err))
+            Self::DuplicateUid { status, body } => status_debug(f, "DuplicateUid", *status, body),
+            Self::UnsupportedFilter { status, body } => {
+                status_debug(f, "UnsupportedFilter", *status, body)
             }
+            Self::UnexpectedRedirect(url) => f
+                .debug_tuple("UnexpectedRedirect")
+                .field(&HttpUrlLog(url.as_str()))
+                .finish(),
+            Self::MemberFailures(failures) => {
+                f.debug_tuple("MemberFailures").field(failures).finish()
+            }
+            Self::InvalidHeader(name) => f.debug_tuple("InvalidHeader").field(name).finish(),
+            Self::Multistatus(err) => f.debug_tuple("Multistatus").field(err).finish(),
+            Self::Send(err) => f.debug_tuple("Send").field(err).finish(),
         }
     }
+}
+
+impl fmt::Display for WebdavSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HttpStatus { status, body } => {
+                let body = summarized(body);
+                write!(f, "WebDAV server returned HTTP {status}{body}")
+            }
+            Self::UnsupportedReport { status, body } => {
+                let body = summarized(body);
+                let message = "WebDAV server does not implement the report";
+                write!(f, "{message} (HTTP {status}){body}")
+            }
+            Self::DuplicateUid { status, body } => {
+                let body = summarized(body);
+                let message = "WebDAV collection already holds a resource with the same UID";
+                write!(f, "{message} (HTTP {status}){body}")
+            }
+            Self::UnsupportedFilter { status, body } => {
+                let body = summarized(body);
+                let message = "WebDAV server does not support the query filter";
+                write!(f, "{message} (HTTP {status}){body}")
+            }
+            Self::UnexpectedRedirect(url) => {
+                let url = HttpUrlLog(url.as_str());
+                write!(f, "WebDAV server returned unexpected redirect to {url}")
+            }
+            Self::MemberFailures(failures) => {
+                write!(f, "WebDAV server failed on {}", joined(failures))
+            }
+            Self::InvalidHeader(name) => {
+                write!(
+                    f,
+                    "WebDAV request header {name} carries a control character"
+                )
+            }
+            Self::Multistatus(err) => fmt::Display::fmt(err, f),
+            Self::Send(_) => f.write_str("WebDAV send failed"),
+        }
+    }
+}
+
+impl core::error::Error for WebdavSendError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Multistatus(err) => core::error::Error::source(err),
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<WebdavMultistatusParseError> for WebdavSendError {
+    fn from(err: WebdavMultistatusParseError) -> Self {
+        Self::Multistatus(err)
+    }
+}
+
+impl From<HttpSendError> for WebdavSendError {
+    fn from(err: HttpSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+/// Successful terminal output of a WebDAV send coroutine.
+#[derive(Debug)]
+pub struct WebdavSendOk<T> {
+    /// The HTTP response head (status line and headers), its body moved to
+    /// [`body`](Self::body).
+    pub response: HttpResponse,
+    /// The coroutine-specific parsed body.
+    pub body: T,
+}
+
+/// Shows a variant carrying a status and a body.
+pub(crate) fn status_debug(
+    f: &mut fmt::Formatter<'_>,
+    name: &str,
+    status: u16,
+    body: &str,
+) -> fmt::Result {
+    f.debug_struct(name)
+        .field("status", &status)
+        .field("body", &body)
+        .finish()
+}
+
+/// Sends `request`, which already carries its body bytes (see
+/// [`request`](crate::rfc4918::request)), and returns the response body as
+/// raw bytes.
+///
+/// A request whose header value carries a control character is never sent:
+/// the coroutine fails with [`WebdavSendError::InvalidHeader`] without asking
+/// anything. A redirect fails with [`WebdavSendError::UnexpectedRedirect`], a
+/// non-2xx status with [`WebdavSendError::HttpStatus`].
+pub async fn webdav_send<V: Yields<HttpSend>>(
+    io: Io<V>,
+    request: HttpRequest,
+) -> Result<WebdavSendOk<Vec<u8>>, WebdavSendError> {
+    if let Some(name) = invalid_header(&request) {
+        return Err(WebdavSendError::InvalidHeader(name.to_string()));
+    }
+
+    debug!("send WebDAV {} request", request.method);
+    trace!("request url: {}", HttpUrlLog(request.url.as_str()));
+
+    let url = request.url.clone();
+    let mut response = http_send(io, HttpSendParams::new(request)).await?;
+
+    if let Some(redirect) = HttpRedirect::from_response(&url, &response) {
+        return Err(WebdavSendError::UnexpectedRedirect(redirect.url));
+    }
+
+    if !response.status.is_success() {
+        let body = String::from_utf8_lossy(&response.body).into_owned();
+        let status = *response.status;
+        return Err(WebdavSendError::HttpStatus { status, body });
+    }
+
+    let body = mem::take(&mut response.body);
+    Ok(WebdavSendOk { response, body })
 }
 
 /// Returns the name of the first header of `request` whose value carries a
@@ -302,11 +329,4 @@ pub(crate) fn check_members(
 fn joined(failures: &[WebdavMemberFailure]) -> String {
     let failures: Vec<String> = failures.iter().map(ToString::to_string).collect();
     failures.join(", ")
-}
-
-#[derive(Debug)]
-#[allow(clippy::large_enum_variant)]
-enum State {
-    Send(Http11Send),
-    Reject(String),
 }

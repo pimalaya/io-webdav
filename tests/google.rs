@@ -1,3 +1,5 @@
+//! # Google live suite
+//!
 //! End-to-end CalDAV + CardDAV tests against Google.
 //!
 //! Google speaks CalDAV/CardDAV over HTTPS but only behind an OAuth2 Bearer
@@ -13,7 +15,7 @@
 //!
 //! ```sh
 //! GOOGLE_ACCESS_TOKEN="ya29...." \
-//! cargo test --test google -- --ignored
+//! cargo test --features pim --test google -- --ignored
 //! ```
 //!
 //! A Workspace service account instead signs its own assertions, so the run
@@ -22,7 +24,7 @@
 //! ```sh
 //! GOOGLE_SERVICE_ACCOUNT_KEY_FILE=key.json \
 //! GOOGLE_SERVICE_ACCOUNT_SUBJECT=google@pimalaya.org \
-//! cargo test --test google -- --ignored
+//! cargo test --features pim --test google -- --ignored
 //! ```
 //!
 //! CI passes the key itself rather than a path, as
@@ -68,30 +70,32 @@
 //! - CardDAV rewrites the vCard `UID` to its own id, so the UID query uses
 //!   the UID read back from the server.
 
-#![cfg(any(
-    feature = "rustls-ring",
-    feature = "rustls-aws",
-    feature = "native-tls"
-))]
-
 mod common;
 
-use std::{borrow::Cow, env, fs, time::Duration};
+use std::{borrow::Cow, env, fs, process, sync::Arc, time::Duration};
 
-use common::live::CarddavCardsChecks;
-use io_webdav::client::WebdavClientStd;
-
+use io_http::coroutine::HttpRedirectDecision;
+use io_net_std::view::NetView;
 use io_oauth::{
-    client::Oauth20ClientStd,
+    client::{Oauth20Run, Oauth20Session},
     rfc7523::{
         assertion::{Oauth20JwtBearerClaims, Oauth20JwtBearerKey},
         auth_grant::Oauth20JwtBearerGrantRequestParams,
     },
 };
-use pimalaya_stream::tls::Tls;
+use io_webdav::client::WebdavRun;
+#[cfg(feature = "pim")]
+use io_webdav::pim::WebdavPimAuth;
 use secrecy::ExposeSecret;
 use serde::Deserialize;
 use url::Url;
+
+#[cfg(feature = "pim")]
+use crate::common::pim::{self, PimChecks};
+use crate::common::{
+    bearer_auth,
+    live::{CarddavCardsChecks, Config, Live, caldav_items, carddav_cards, google_carddav_base},
+};
 
 /// The scope CalDAV needs whole: its narrowed forms are refused with a 403.
 const CALDAV_SCOPES: [&str; 1] = ["https://www.googleapis.com/auth/calendar"];
@@ -104,6 +108,18 @@ const CARDDAV_SCOPES: [&str; 2] = [
 
 const DEFAULT_SUBJECT: &str = "google@pimalaya.org";
 
+/// The catalogue minting a token: the OAuth commands ask the time module
+/// too.
+mod oauth {
+    use io_free::app;
+
+    app! {
+        net: io_net_std;
+        env: io_env_std;
+        time: io_time_std;
+    }
+}
+
 /// CalDAV event CRUD inside the primary calendar of the service account
 /// itself, the one principal a key gets the full `calendar` scope for.
 #[test]
@@ -111,9 +127,9 @@ const DEFAULT_SUBJECT: &str = "google@pimalaya.org";
 fn caldav() {
     let calendar_id = env::var("GOOGLE_CALENDAR_ID").unwrap_or("events".into());
 
-    common::live::caldav_items(
+    caldav_items(
         "https://apidata.googleusercontent.com/caldav/v2/",
-        common::bearer_auth(&token(None, &CALDAV_SCOPES)),
+        Some(bearer_auth(&token(None, &CALDAV_SCOPES))),
         &calendar_id,
     );
 }
@@ -141,12 +157,21 @@ fn caldav_secondary_calendars() {
     };
 
     let base = Url::parse("https://apidata.googleusercontent.com/caldav/v2/").unwrap();
-    let auth = common::bearer_auth(&token(None, &CALDAV_SCOPES));
-    let mut client = WebdavClientStd::connect(&base, auth, Default::default()).expect("connect");
-    client.current_user_principal().expect("principal");
-    client.calendar_home_set().expect("home set");
+    let auth = bearer_auth(&token(None, &CALDAV_SCOPES));
+    let mut client = Live::new(base, Some(auth));
+    client
+        .app
+        .webdav_current_user_principal(&mut client.session)
+        .expect("principal");
+    client
+        .app
+        .caldav_calendar_home_set(&mut client.session)
+        .expect("home set");
 
-    let calendars = client.list_calendars().expect("list calendars");
+    let calendars = client
+        .app
+        .caldav_calendar_list(&mut client.session)
+        .expect("list calendars");
     let find = |id: &str| {
         calendars
             .iter()
@@ -163,7 +188,7 @@ fn caldav_secondary_calendars() {
     );
     assert_ne!(source.id, target.id);
 
-    let uid = format!("io-webdav-{}", std::process::id());
+    let uid = format!("io-webdav-{}", process::id());
     let ics = format!(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//io-webdav//tests//EN\r\n\
          BEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20261029T080000Z\r\n\
@@ -171,29 +196,51 @@ fn caldav_secondary_calendars() {
          SUMMARY:io-webdav secondary\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
     );
     let created = client
-        .create_item(&source.id, &format!("{uid}.ics"), ics.into_bytes())
+        .app
+        .caldav_item_create(
+            &mut client.session,
+            &source.id,
+            &format!("{uid}.ics"),
+            ics.into_bytes(),
+        )
         .expect("create event in the secondary calendar");
-    let read = client.read_item(&source.id, &created.id);
+    let read = client
+        .app
+        .caldav_item_read(&mut client.session, &source.id, &created.id);
     assert!(
         read.is_ok(),
         "event not found where it was written: {read:?}"
     );
 
-    let moved = client.move_item(&source.id, &created.id, &target.id, None);
+    let moved = client.app.caldav_item_move(
+        &mut client.session,
+        &source.id,
+        &created.id,
+        &target.id,
+        None,
+    );
     eprintln!("move: {moved:?}");
     if moved.is_ok() {
         eprintln!(
             "after move, target read: {:?}",
-            client.read_item(&target.id, &created.id).map(|_| ())
+            client
+                .app
+                .caldav_item_read(&mut client.session, &target.id, &created.id)
+                .map(|_| ())
         );
         eprintln!(
             "after move, source read: {:?}",
-            client.read_item(&source.id, &created.id).map(|_| ())
+            client
+                .app
+                .caldav_item_read(&mut client.session, &source.id, &created.id)
+                .map(|_| ())
         );
     }
 
     for calendar in [&source, &target] {
-        let _ = client.delete_item(&calendar.id, &created.id, None);
+        let _ = client
+            .app
+            .caldav_item_delete(&mut client.session, &calendar.id, &created.id, None);
     }
 }
 
@@ -205,19 +252,97 @@ fn carddav() {
     let token = token(Some(&subject()), &CARDDAV_SCOPES);
     let addressbook_id = env::var("GOOGLE_ADDRESSBOOK_ID").unwrap_or("default".into());
 
-    let base = common::live::google_carddav_base(&token);
+    let base = google_carddav_base(&token);
     // NOTE: Google answers sync-collection but reports neither the creation
     // nor the removal of a card made over CardDAV, and applies a stale
     // If-Match update instead of refusing it with 412.
-    common::live::carddav_cards(
+    carddav_cards(
         base.as_str(),
-        common::bearer_auth(&token),
+        Some(bearer_auth(&token)),
         &addressbook_id,
         CarddavCardsChecks {
             sync: false,
             if_match: false,
         },
     );
+}
+
+/// The CardDAV binding of io-pim, inside the same address book.
+///
+/// Google gives a card a `UID` of its own, so a second one is no duplicate,
+/// and it applies a stale `If-Match`.
+#[cfg(feature = "pim")]
+#[test]
+#[ignore = "requires GOOGLE_ACCESS_TOKEN or a service account key, and --ignored"]
+fn pim_carddav() {
+    let token = token(Some(&subject()), &CARDDAV_SCOPES);
+    let addressbook_id = env::var("GOOGLE_ADDRESSBOOK_ID").unwrap_or("default".into());
+    let base = google_carddav_base(&token);
+    let checks = PimChecks {
+        duplicate: false,
+        if_match: false,
+        missing: false,
+        todo: false,
+    };
+    pim::carddav(
+        base.as_str(),
+        WebdavPimAuth::Bearer,
+        &token,
+        Some(&addressbook_id),
+        checks,
+    );
+}
+
+/// The CalDAV binding of io-pim, inside the primary calendar of the service
+/// account itself: events alone, Google keeping no to-do over CalDAV.
+///
+/// What it answers a `UID` added twice is not asserted.
+#[cfg(feature = "pim")]
+#[test]
+#[ignore = "requires GOOGLE_ACCESS_TOKEN or a service account key, and --ignored"]
+fn pim_caldav() {
+    let calendar_id = env::var("GOOGLE_CALENDAR_ID").unwrap_or("events".into());
+    let checks = PimChecks {
+        duplicate: false,
+        if_match: true,
+        missing: false,
+        todo: false,
+    };
+    pim::caldav::caldav(
+        "https://apidata.googleusercontent.com/caldav/v2/",
+        WebdavPimAuth::Bearer,
+        &token(None, &CALDAV_SCOPES),
+        Some(&calendar_id),
+        checks,
+    );
+}
+
+/// The session itself discovers the CardDAV home set from
+/// `.well-known/carddav`: Google answers the authenticated PROPFIND with a
+/// 301 on its own origin, which the session follows with the credential,
+/// then goes on at the principal on its base URL.
+#[test]
+#[ignore = "requires GOOGLE_ACCESS_TOKEN or a service account key, and --ignored"]
+fn carddav_discovery_follows_the_well_known_redirect() {
+    let token = token(Some(&subject()), &CARDDAV_SCOPES);
+    let base = Url::parse("https://www.googleapis.com/.well-known/carddav").unwrap();
+    let mut client = Live::new(base, Some(bearer_auth(&token)));
+    client.session.redirect_decide = |params| {
+        if params.same_origin {
+            HttpRedirectDecision::FollowWithAuth
+        } else {
+            params.proposed
+        }
+    };
+
+    let home = client
+        .app
+        .carddav_addressbook_home_set(&mut client.session)
+        .expect("discovery through the well-known redirect");
+
+    assert_eq!(home.host_str(), Some("www.googleapis.com"));
+    let principal = client.session.principal_url.as_ref().unwrap();
+    assert_eq!(principal.host_str(), Some("www.googleapis.com"));
 }
 
 /// The delegated user whose contacts the CardDAV test borrows.
@@ -285,9 +410,9 @@ fn mint_token(key: &str, subject: Option<&str>, scopes: &[&str]) -> String {
 
     let token_uri: Url = key.token_uri.parse().expect("the token URI is a valid URL");
 
-    let mut client =
-        Oauth20ClientStd::connect(token_uri, &Tls::default(), key.client_email.as_str())
-            .expect("connect to the token endpoint");
+    let config = Config(Arc::new(NetView::default()));
+    let mut app = oauth::App::new(&config);
+    let mut session = Oauth20Session::new(token_uri, key.client_email.as_str());
 
     let claims = Oauth20JwtBearerClaims {
         iss: key.client_email.as_str().into(),
@@ -296,10 +421,8 @@ fn mint_token(key: &str, subject: Option<&str>, scopes: &[&str]) -> String {
         ..Default::default()
     };
 
-    // NOTE: iat and exp come from the clock here, in the std client; the
-    // coroutine layer underneath stays clock-free.
-    let assertion = client
-        .sign_jwt_bearer_assertion(&signer, claims, None, Duration::from_secs(600))
+    let assertion = session
+        .jwt_bearer_assertion_sign(&signer, claims, None, Duration::from_secs(600))
         .expect("sign the assertion");
 
     let params = Oauth20JwtBearerGrantRequestParams {
@@ -307,8 +430,8 @@ fn mint_token(key: &str, subject: Option<&str>, scopes: &[&str]) -> String {
         scope: Default::default(),
     };
 
-    let response = client
-        .request_jwt_bearer_grant(params)
+    let response = app
+        .oauth20_jwt_bearer_grant_request(&mut session, params)
         .expect("trade the assertion for an access token");
 
     match response {

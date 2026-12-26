@@ -7,12 +7,13 @@
 
 use crate::rfc4918::xml::lanes::{LaneMask, Lanes};
 
-pub(crate) type Vector = [u64; 2];
-pub(crate) type Bits = u128;
 pub(crate) const LANE_BITS: u32 = 8;
 
 const ONES: u64 = 0x0101_0101_0101_0101;
 const HIGHS: u64 = 0x8080_8080_8080_8080;
+
+pub(crate) type Vector = [u64; 2];
+pub(crate) type Bits = u128;
 
 impl Lanes {
     #[inline(always)]

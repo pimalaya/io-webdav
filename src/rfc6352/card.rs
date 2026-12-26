@@ -40,8 +40,12 @@ use crate::{
     rfc6352::addressbook::ADDRESS_DATA,
 };
 
+/// Properties requested when listing or batch-fetching card bodies.
+#[cfg(feature = "client")]
+pub(crate) const CARD_PROPS: &[WebdavProperty] = &[GETETAG, ADDRESS_DATA];
+
 /// Card reference (id plus ETag, no body) returned by
-/// [`CarddavCardEnum`](crate::rfc6352::card::enumerate::CarddavCardEnum).
+/// [`carddav_card_enum`](crate::rfc6352::card::enumerate::carddav_card_enum).
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CarddavCardRef {
     /// Resource id: the last path segment of the card href, read as
@@ -56,7 +60,7 @@ pub struct CarddavCardRef {
 }
 
 /// Raw card entry returned by
-/// [`CarddavCardList`](crate::rfc6352::card::list::CarddavCardList).
+/// [`carddav_card_list`](crate::rfc6352::card::list::carddav_card_list).
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CarddavCardEntry {
     /// Resource id: the last path segment of the card's href (see
@@ -69,10 +73,6 @@ pub struct CarddavCardEntry {
     /// Raw vCard bytes: the whole text of `address-data`, untrimmed.
     pub data: Vec<u8>,
 }
-
-/// Properties requested when listing or batch-fetching card bodies.
-#[cfg(feature = "client")]
-pub(crate) const CARD_PROPS: &[WebdavProperty] = &[GETETAG, ADDRESS_DATA];
 
 /// Joins an addressbook collection path with a card resource id into the card
 /// resource path. io-webdav never adds nor strips an extension.
@@ -144,4 +144,34 @@ pub(crate) fn card_from_response(
         etag: unquoted_etag(response.props.getetag),
         data: data.into_bytes(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::rfc6352::card::*;
+
+    #[test]
+    fn card_join_path_keeps_the_resource_name_verbatim() {
+        assert_eq!(
+            join_path("/dav/books/contacts/", "/alice.vcf"),
+            "/dav/books/contacts/alice.vcf"
+        );
+        assert_eq!(
+            join_path("/dav/books/contacts", "bob"),
+            "/dav/books/contacts/bob"
+        );
+    }
+
+    #[test]
+    fn card_join_path_percent_encodes_what_a_segment_cannot_hold() {
+        for (id, path) in [
+            ("My Card.vcf", "/dav/books/My%20Card.vcf"),
+            ("My%20Card.vcf", "/dav/books/My%20Card.vcf"),
+            ("/a b.vcf", "/dav/books/a%20b.vcf"),
+            ("sub/x#y.vcf", "/dav/books/sub/x%23y.vcf"),
+            ("a%40b+c;d.vcf", "/dav/books/a%40b+c;d.vcf"),
+        ] {
+            assert_eq!(join_path("/dav/books/", id), path, "{id:?}");
+        }
+    }
 }

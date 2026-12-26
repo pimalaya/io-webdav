@@ -153,3 +153,85 @@ impl WebdavPrecondition {
         format!("{XML_DECL}<D:error{NAMESPACE_DECLS}>{condition}</D:error>")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::{string::ToString, vec};
+
+    use crate::{
+        rfc4918::parse_multistatus,
+        server::{
+            multistatus::{WebdavMultistatusBody, WebdavResponseBody},
+            precondition::*,
+        },
+    };
+
+    #[test]
+    fn every_precondition_writes_a_well_formed_error() {
+        let hrefs = vec!["/a".to_string(), "/b".to_string()];
+        let all = [
+            WebdavPrecondition::LockTokenMatchesRequestUri,
+            WebdavPrecondition::LockTokenSubmitted(hrefs.clone()),
+            WebdavPrecondition::NoConflictingLock(vec![]),
+            WebdavPrecondition::NoExternalEntities,
+            WebdavPrecondition::PreservedLiveProperties,
+            WebdavPrecondition::PropfindFiniteDepth,
+            WebdavPrecondition::CannotModifyProtectedProperty,
+            WebdavPrecondition::ResourceMustBeNull,
+            WebdavPrecondition::ValidResourcetype,
+            WebdavPrecondition::SupportedReport,
+            WebdavPrecondition::NumberOfMatchesWithinLimits,
+            WebdavPrecondition::ValidSyncToken,
+            WebdavPrecondition::CalendarSupportedData,
+            WebdavPrecondition::CalendarValidData,
+            WebdavPrecondition::CalendarValidObjectResource,
+            WebdavPrecondition::CalendarSupportedComponent,
+            WebdavPrecondition::CalendarNoUidConflict("/c".into()),
+            WebdavPrecondition::CalendarCollectionLocationOk,
+            WebdavPrecondition::CalendarMaxResourceSize,
+            WebdavPrecondition::CalendarMinDateTime,
+            WebdavPrecondition::CalendarMaxDateTime,
+            WebdavPrecondition::CalendarMaxInstances,
+            WebdavPrecondition::CalendarMaxAttendeesPerInstance,
+            WebdavPrecondition::CalendarValidFilter,
+            WebdavPrecondition::CalendarSupportedFilter,
+            WebdavPrecondition::CalendarSupportedCollation,
+            WebdavPrecondition::AddressbookSupportedData,
+            WebdavPrecondition::AddressbookValidData,
+            WebdavPrecondition::AddressbookNoUidConflict("/v".into()),
+            WebdavPrecondition::AddressbookCollectionLocationOk,
+            WebdavPrecondition::AddressbookMaxResourceSize,
+            WebdavPrecondition::AddressbookSupportedDataConversion,
+            WebdavPrecondition::AddressbookSupportedFilter,
+            WebdavPrecondition::AddressbookSupportedCollation,
+        ];
+
+        for condition in all {
+            let response = WebdavResponseBody {
+                href: "/x".into(),
+                status: Some(403),
+                error: Some(condition.clone()),
+                description: Some("refused".into()),
+                ..Default::default()
+            };
+            let body = WebdavMultistatusBody {
+                responses: vec![response],
+                ..Default::default()
+            };
+            let ms = parse_multistatus(&body.to_xml()).unwrap();
+            assert_eq!(ms.responses[0].status, Some(403), "{condition:?}");
+
+            let error = condition.error_body();
+            let wrapped = error
+                .replace("<D:error", "<D:multistatus")
+                .replace("</D:error>", "</D:multistatus>");
+            assert!(parse_multistatus(&wrapped).is_ok(), "{error}");
+        }
+
+        let submitted = WebdavPrecondition::LockTokenSubmitted(hrefs).to_xml();
+        assert_eq!(
+            submitted,
+            "<D:lock-token-submitted><D:href>/a</D:href><D:href>/b</D:href></D:lock-token-submitted>"
+        );
+    }
+}

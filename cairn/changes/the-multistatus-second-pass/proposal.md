@@ -7,6 +7,8 @@ created: 2026-11-04
 
 # The multistatus second pass
 
+Parked on 2026-12-06 until after the io-free port (change coroutine-v2): it measures code the port rewrites, so it resumes on the ported crate.
+
 ## Why
 
 This is the handoff for the next session on io-webdav's multistatus speed, after the first pass (change the-multistatus-speed-pass, log 2026-11-04-the-multistatus-speed-pass). It says where the parse stands, where its time goes now, the levers left and what they need, how to measure, and what must not move. Read the log first: it says what landed and what was tried and dropped.

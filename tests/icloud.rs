@@ -1,3 +1,5 @@
+//! # iCloud live suite
+//!
 //! End-to-end CalDAV + CardDAV tests against Apple iCloud.
 //!
 //! iCloud serves CalDAV and CardDAV over HTTPS behind HTTP Basic auth, but only
@@ -27,20 +29,17 @@
 //! `p52-caldav.icloud.com`). The shared helper keeps only the discovered path
 //! and replays it against the generic host, which iCloud routes to the right
 //! partition by credential. If a future iCloud change starts requiring the
-//! partition host outright, swap the base URL for the advertised one (or
-//! reconnect via `WebdavClientStd::set_stream`).
-
-#![cfg(any(
-    feature = "rustls-ring",
-    feature = "rustls-aws",
-    feature = "native-tls"
-))]
+//! partition host outright, swap the base URL for the advertised one, the
+//! client opening its connection there itself.
 
 mod common;
 
 use std::env;
 
-use common::live::CarddavCardsChecks;
+use crate::common::{
+    basic_auth,
+    live::{CarddavCardsChecks, caldav_items, carddav_cards},
+};
 
 /// CalDAV event CRUD inside an existing iCloud calendar.
 #[test]
@@ -50,9 +49,9 @@ fn caldav() {
     let password = env::var("ICLOUD_APP_PASSWORD").expect("ICLOUD_APP_PASSWORD not set");
     let calendar_id = env::var("ICLOUD_CALENDAR_ID").expect("ICLOUD_CALENDAR_ID not set");
 
-    common::live::caldav_items(
+    caldav_items(
         "https://caldav.icloud.com/",
-        common::basic_auth(&email, &password),
+        Some(basic_auth(&email, &password)),
         &calendar_id,
     );
 }
@@ -65,9 +64,9 @@ fn carddav() {
     let password = env::var("ICLOUD_APP_PASSWORD").expect("ICLOUD_APP_PASSWORD not set");
     let addressbook_id = env::var("ICLOUD_ADDRESSBOOK_ID").unwrap_or("card".into());
 
-    common::live::carddav_cards(
+    carddav_cards(
         "https://contacts.icloud.com/",
-        common::basic_auth(&email, &password),
+        Some(basic_auth(&email, &password)),
         &addressbook_id,
         CarddavCardsChecks {
             sync: true,

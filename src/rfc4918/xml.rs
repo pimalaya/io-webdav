@@ -232,6 +232,11 @@ fn name_end<const OPEN: bool>(bytes: &[u8], from: usize) -> Option<(usize, Optio
     None
 }
 
+/// Whether XML 1.0 allows `c` in a document, escaped or not.
+pub(crate) fn is_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | ' '..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..)
+}
+
 /// Whether two names are equal, compared inline: names are short, and a
 /// slice comparison is a call.
 #[inline(always)]

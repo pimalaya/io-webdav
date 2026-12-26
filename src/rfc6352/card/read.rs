@@ -8,107 +8,84 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "client")]
+//! # fn main() {
+//! use io_free::run::Run;
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4918::WebdavAuth,
-//!     rfc6352::card::read::CarddavCardRead,
+//!     client::WebdavSession,
+//!     rfc6352::card::read::carddav_card_read,
 //! };
-//! use url::Url;
+//! # use std::sync::Arc;
+//! # use io_free::app;
+//! # use io_net_std::view::NetView;
+//! # app! {
+//! #     net: io_net_std;
+//! #     env: io_env_std;
+//! # }
+//! # struct Config(Arc<NetView>);
+//! # impl AsRef<Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &Arc<NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(Arc::new(Default::default()));
+//! # let mut app = App::new(&config);
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
+//! let base_url = "https://dav.example.org/".parse().unwrap();
+//! let mut session = WebdavSession::new(base_url, None);
 //!
-//! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let mut coroutine =
-//!     CarddavCardRead::new(&base_url, &auth, "io-webdav", "/dav/addressbooks/contacts/", "alice");
-//! let mut arg = None;
-//!
-//! let card = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(card)) => break card,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
-//!
-//! println!("{} bytes, etag {:?}", card.data.len(), card.etag);
+//! let addressbook = "/dav/addressbooks/alice/family/";
+//! let coroutine = app.run(|io| {
+//!     session.run(io, async |http, base, auth, ua| {
+//!         carddav_card_read(
+//!             http, base, auth, ua,
+//!             addressbook, "card-1.vcf",
+//!         )
+//!         .await
+//!     })
+//! });
+//! let item = coroutine.unwrap();
+//! println!("{} bytes, etag {:?}", item.data.len(), item.etag);
+//! # }
+//! # #[cfg(not(feature = "client"))]
+//! # fn main() {}
 //! ```
 
 use alloc::{string::String, vec::Vec};
 
-use log::trace;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
+use secrecy::SecretString;
 use url::Url;
 
 use crate::{
-    coroutine::*,
     rfc4918::{
-        WebdavAuth,
-        get::WebdavGet,
+        get::webdav_get,
         read_etag,
         send::{WebdavSendError, WebdavSendOk},
     },
     rfc6352::card::join_path,
-    webdav_try,
 };
 
-/// Coroutine that reads a card.
-#[derive(Debug)]
-pub struct CarddavCardRead {
-    state: State,
+/// Reads the card `id`, the resource id as a listing returns it
+/// (`CarddavCardEntry::id`).
+pub async fn carddav_card_read<V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    addressbook_path: &str,
+    id: &str,
+) -> Result<CarddavCardBody, WebdavSendError> {
+    let path = join_path(addressbook_path, id);
+    let WebdavSendOk { response, body } =
+        webdav_get(io, base_url, http_auth, user_agent, &path).await?;
+    let etag = read_etag(&response);
+
+    Ok(CarddavCardBody { data: body, etag })
 }
 
-impl CarddavCardRead {
-    /// Builds a new `read-card` coroutine. `id` is the resource id, as a
-    /// listing returns it (`CarddavCardEntry::id`).
-    pub fn new(
-        base_url: &Url,
-        auth: &WebdavAuth,
-        user_agent: &str,
-        addressbook_path: &str,
-        id: &str,
-    ) -> Self {
-        let path = join_path(addressbook_path, id);
-        Self {
-            state: State::WebdavGet(WebdavGet::new(base_url, auth, user_agent, &path)),
-        }
-    }
-}
-
-impl WebdavCoroutine for CarddavCardRead {
-    type Yield = WebdavYield;
-    type Return = Result<CarddavCardBody, WebdavSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::WebdavGet(get) => {
-                let WebdavSendOk { response, body, .. } = webdav_try!(get, arg);
-                let etag = read_etag(&response);
-                WebdavCoroutineState::Complete(Ok(CarddavCardBody { data: body, etag }))
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    WebdavGet(WebdavGet),
-}
-
-/// Card body plus optional ETag returned by [`CarddavCardRead`].
+/// Card body plus optional ETag returned by [`carddav_card_read`].
 #[derive(Clone, Debug)]
 pub struct CarddavCardBody {
     /// Raw vCard bytes.

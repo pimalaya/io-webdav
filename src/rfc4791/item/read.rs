@@ -8,107 +8,84 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
+//! # #[cfg(feature = "client")]
+//! # fn main() {
+//! use io_free::run::Run;
 //! use io_webdav::{
-//!     coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-//!     rfc4791::item::read::CaldavItemRead,
-//!     rfc4918::WebdavAuth,
+//!     client::WebdavSession,
+//!     rfc4791::item::read::caldav_item_read,
 //! };
-//! use url::Url;
+//! # use std::sync::Arc;
+//! # use io_free::app;
+//! # use io_net_std::view::NetView;
+//! # app! {
+//! #     net: io_net_std;
+//! #     env: io_env_std;
+//! # }
+//! # struct Config(Arc<NetView>);
+//! # impl AsRef<Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &Arc<NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(Arc::new(Default::default()));
+//! # let mut app = App::new(&config);
 //!
-//! // Ready stream, already connected and TLS-negotiated
-//! let mut stream = TcpStream::connect("dav.example.org:443").unwrap();
-//! let mut buf = [0u8; 4096];
+//! let base_url = "https://dav.example.org/".parse().unwrap();
+//! let mut session = WebdavSession::new(base_url, None);
 //!
-//! let base_url: Url = "https://dav.example.org/".parse().unwrap();
-//! let auth = WebdavAuth::None;
-//! let mut coroutine =
-//!     CaldavItemRead::new(&base_url, &auth, "io-webdav", "/dav/calendars/personal/", "event-1.ics");
-//! let mut arg = None;
-//!
-//! let item = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         WebdavCoroutineState::Complete(Ok(item)) => break item,
-//!         WebdavCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
-//!
+//! let calendar = "/dav/calendars/alice/work/";
+//! let coroutine = app.run(|io| {
+//!     session.run(io, async |http, base, auth, ua| {
+//!         caldav_item_read(
+//!             http, base, auth, ua,
+//!             calendar, "event-1.ics",
+//!         )
+//!         .await
+//!     })
+//! });
+//! let item = coroutine.unwrap();
 //! println!("{} bytes, etag {:?}", item.data.len(), item.etag);
+//! # }
+//! # #[cfg(not(feature = "client"))]
+//! # fn main() {}
 //! ```
 
 use alloc::{string::String, vec::Vec};
 
-use log::trace;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
+use secrecy::SecretString;
 use url::Url;
 
 use crate::{
-    coroutine::*,
     rfc4791::item::join_path,
     rfc4918::{
-        WebdavAuth,
-        get::WebdavGet,
+        get::webdav_get,
         read_etag,
         send::{WebdavSendError, WebdavSendOk},
     },
-    webdav_try,
 };
 
-/// Coroutine that reads a calendar item.
-#[derive(Debug)]
-pub struct CaldavItemRead {
-    state: State,
+/// Reads the calendar item `id`, the resource id as a listing returns it
+/// (`CaldavItemEntry::id`).
+pub async fn caldav_item_read<V: Yields<HttpSend>>(
+    io: Io<V>,
+    base_url: &Url,
+    http_auth: Option<&SecretString>,
+    user_agent: &str,
+    calendar_path: &str,
+    id: &str,
+) -> Result<CaldavItemBody, WebdavSendError> {
+    let path = join_path(calendar_path, id);
+    let WebdavSendOk { response, body } =
+        webdav_get(io, base_url, http_auth, user_agent, &path).await?;
+    let etag = read_etag(&response);
+
+    Ok(CaldavItemBody { data: body, etag })
 }
 
-impl CaldavItemRead {
-    /// Builds a new `read-item` coroutine. `id` is the resource id, as a
-    /// listing returns it (`CaldavItemEntry::id`).
-    pub fn new(
-        base_url: &Url,
-        auth: &WebdavAuth,
-        user_agent: &str,
-        calendar_path: &str,
-        id: &str,
-    ) -> Self {
-        let path = join_path(calendar_path, id);
-        Self {
-            state: State::WebdavGet(WebdavGet::new(base_url, auth, user_agent, &path)),
-        }
-    }
-}
-
-impl WebdavCoroutine for CaldavItemRead {
-    type Yield = WebdavYield;
-    type Return = Result<CaldavItemBody, WebdavSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> WebdavCoroutineState<Self::Yield, Self::Return> {
-        trace!("sending request");
-        match &mut self.state {
-            State::WebdavGet(get) => {
-                let WebdavSendOk { response, body, .. } = webdav_try!(get, arg);
-                let etag = read_etag(&response);
-                WebdavCoroutineState::Complete(Ok(CaldavItemBody { data: body, etag }))
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    WebdavGet(WebdavGet),
-}
-
-/// Item body plus optional ETag returned by [`CaldavItemRead`].
+/// Item body plus optional ETag returned by [`caldav_item_read`].
 #[derive(Clone, Debug)]
 pub struct CaldavItemBody {
     /// Raw iCalendar bytes.
