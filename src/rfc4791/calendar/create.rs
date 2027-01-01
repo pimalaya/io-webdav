@@ -58,12 +58,20 @@ use crate::{
     rfc4791::calendar::{CaldavCalendar, join_path, mkcalendar_body, property_set},
     rfc4918::{
         request::WebdavRequest,
-        send::{WebdavSendError, webdav_send},
+        send::{WebdavSendError, check_created, webdav_send},
     },
 };
 
 /// Creates a calendar collection at `home_set_path` joined with
 /// `calendar.id`.
+///
+/// A server refusing one of the properties creates nothing, and may say so in
+/// a 207: the creation fails with [`WebdavSendError::PropertiesRejected`]. One
+/// dropping a property without a word creates the calendar, which a listing
+/// alone tells. Only [`display_name`](CaldavCalendar::display_name),
+/// [`color`](CaldavCalendar::color),
+/// [`description`](CaldavCalendar::description), [`tz`](CaldavCalendar::tz)
+/// and [`components`](CaldavCalendar::components) are sent.
 pub async fn caldav_calendar_create<V: Yields<HttpSend>>(
     io: Io<V>,
     base_url: &Url,
@@ -78,6 +86,6 @@ pub async fn caldav_calendar_create<V: Yields<HttpSend>>(
         .content_type_xml()
         .body(mkcalendar_body(&set));
 
-    webdav_send(io, request).await?;
+    check_created(webdav_send(io, request).await?)?;
     Ok(())
 }

@@ -61,7 +61,8 @@ use url::Url;
 use crate::{
     rfc4791::calendar::{CALENDAR, CaldavCalendar, LIST_PROPS},
     rfc4918::{
-        WebdavChildNames, WebdavReportSet, collection_id, non_empty,
+        WebdavChildNames, WebdavHrefs, WebdavPrivilegeSet, WebdavReportSet, collection_id,
+        non_empty,
         propfind::webdav_propfind,
         send::WebdavSendError,
         typed::{WebdavMultistatusOf, WebdavResponseOf},
@@ -111,6 +112,8 @@ struct CalendarProps {
     sync_token: Option<String>,
     supported_report_set: Option<WebdavReportSet>,
     calendar_timezone: Option<String>,
+    owner: Option<WebdavHrefs>,
+    current_user_privilege_set: Option<WebdavPrivilegeSet>,
 }
 
 /// A `supported-calendar-component-set` (RFC 4791 §5.2.3), each type the
@@ -132,11 +135,9 @@ fn from_response(
     home_set_path: &str,
 ) -> Option<CaldavCalendar> {
     let props = response.props;
+    let types = props.resourcetype.unwrap_or_default().0;
 
-    if !props
-        .resourcetype
-        .is_some_and(|types| types.0.contains_key(CALENDAR.local))
-    {
+    if !types.contains_key(CALENDAR.local) {
         trace!("skip non-calendar response {}", HttpUrlLog(&response.href));
         return None;
     }
@@ -165,5 +166,12 @@ fn from_response(
             .supported_report_set
             .map(WebdavReportSet::reports)
             .unwrap_or_default(),
+        owner: props
+            .owner
+            .map(|owner| owner.0.into_iter().next().unwrap_or_default()),
+        privileges: props
+            .current_user_privilege_set
+            .map(WebdavPrivilegeSet::privileges),
+        types: types.into_keys().collect(),
     })
 }

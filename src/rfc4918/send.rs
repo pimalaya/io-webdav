@@ -73,7 +73,8 @@ use log::{debug, trace};
 use url::Url;
 
 use crate::rfc4918::{
-    WebdavMemberFailure, WebdavMultistatusParseError, body_text, parse_multistatus, summarized,
+    WebdavMemberFailure, WebdavMultistatusParseError, WebdavPropFailure, body_text,
+    parse_multistatus, summarized,
 };
 
 /// Failure causes during a WebDAV send.
@@ -130,7 +131,14 @@ pub enum WebdavSendError {
     UnexpectedRedirect(Url),
     /// The server answered a `DELETE`, `COPY` or `MOVE` with a 207 naming the
     /// members it failed on (RFC 4918 §9.6.1, §9.8.5, §9.9.4).
+    ///
+    /// Raised too by a creation answered 207 when it refused the collection
+    /// itself.
     MemberFailures(Vec<WebdavMemberFailure>),
+    /// The server answered a `MKCALENDAR` with a 207 refusing these
+    /// properties, and so created nothing: RFC 4791 §5.3.1 wants all of them
+    /// set or none.
+    PropertiesRejected(Vec<WebdavPropFailure>),
     /// The value of the named request header carries a control character,
     /// which could end its line; nothing was sent.
     InvalidHeader(String),
@@ -157,6 +165,9 @@ impl fmt::Debug for WebdavSendError {
                 .finish(),
             Self::MemberFailures(failures) => {
                 f.debug_tuple("MemberFailures").field(failures).finish()
+            }
+            Self::PropertiesRejected(failures) => {
+                f.debug_tuple("PropertiesRejected").field(failures).finish()
             }
             Self::InvalidHeader(name) => f.debug_tuple("InvalidHeader").field(name).finish(),
             Self::Multistatus(err) => f.debug_tuple("Multistatus").field(err).finish(),
@@ -193,6 +204,10 @@ impl fmt::Display for WebdavSendError {
             }
             Self::MemberFailures(failures) => {
                 write!(f, "WebDAV server failed on {}", joined(failures))
+            }
+            Self::PropertiesRejected(failures) => {
+                let failures = joined(failures);
+                write!(f, "WebDAV server refused to create with {failures}")
             }
             Self::InvalidHeader(name) => {
                 write!(
@@ -325,8 +340,46 @@ pub(crate) fn check_members(
     Err(WebdavSendError::MemberFailures(failures))
 }
 
-/// Renders failed members as `href (status), href (status)`.
-fn joined(failures: &[WebdavMemberFailure]) -> String {
+/// Fails a creation answered 207 when it refused a property or the collection
+/// itself: a server setting all of the properties or none created nothing.
+///
+/// A 207 accepting every property is a creation, and any other 2xx status is
+/// one without its body being read: a property the server dropped without a
+/// word shows in a listing alone.
+pub(crate) fn check_created(
+    ok: WebdavSendOk<Vec<u8>>,
+) -> Result<WebdavSendOk<Vec<u8>>, WebdavSendError> {
+    if *ok.response.status != 207 {
+        return Ok(ok);
+    }
+
+    let mut members = Vec::new();
+    let mut properties = Vec::new();
+
+    for entry in parse_multistatus(&body_text(&ok.body))?.responses {
+        if entry.status.is_some_and(|status| status / 100 != 2) {
+            members.push(WebdavMemberFailure {
+                href: entry.href,
+                status: entry.status,
+            });
+        }
+        properties.extend(entry.failures);
+    }
+
+    if !properties.is_empty() {
+        return Err(WebdavSendError::PropertiesRejected(properties));
+    }
+
+    if !members.is_empty() {
+        return Err(WebdavSendError::MemberFailures(members));
+    }
+
+    Ok(ok)
+}
+
+/// Renders failures as `name (status), name (status)`, the name a href or a
+/// property.
+fn joined(failures: &[impl ToString]) -> String {
     let failures: Vec<String> = failures.iter().map(ToString::to_string).collect();
     failures.join(", ")
 }

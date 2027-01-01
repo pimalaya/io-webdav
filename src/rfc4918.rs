@@ -117,6 +117,17 @@ pub const SUPPORTED_REPORT_SET: WebdavProperty = WebdavProperty {
     ns: DAV,
     local: "supported-report-set",
 };
+/// `DAV:owner` (RFC 3744 §5.1), the principal owning a resource.
+pub const OWNER: WebdavProperty = WebdavProperty {
+    ns: DAV,
+    local: "owner",
+};
+/// `DAV:current-user-privilege-set` (RFC 3744 §5.4), what the signed-in user
+/// may do on a resource.
+pub const CURRENT_USER_PRIVILEGE_SET: WebdavProperty = WebdavProperty {
+    ns: DAV,
+    local: "current-user-privilege-set",
+};
 /// `CS:getctag` (CalendarServer extension), bumped on every collection change.
 pub const GETCTAG: WebdavProperty = WebdavProperty {
     ns: CALENDARSERVER,
@@ -971,6 +982,26 @@ impl WebdavReportSet {
 pub(crate) struct WebdavSupportedReport {
     #[serde(default)]
     pub report: WebdavChildNames,
+}
+
+/// A `current-user-privilege-set` (RFC 3744 §5.4): one `privilege` per
+/// privilege, each holding the privilege element itself.
+#[cfg(feature = "client")]
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct WebdavPrivilegeSet {
+    #[serde(default)]
+    pub privilege: Vec<WebdavChildNames>,
+}
+
+#[cfg(feature = "client")]
+impl WebdavPrivilegeSet {
+    /// Returns the local names of the privileges granted.
+    pub(crate) fn privileges(self) -> BTreeSet<String> {
+        self.privilege
+            .into_iter()
+            .flat_map(|privilege| privilege.0.into_keys())
+            .collect()
+    }
 }
 
 /// Returns `text` unless it is empty.

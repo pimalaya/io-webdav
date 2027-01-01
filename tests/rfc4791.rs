@@ -465,6 +465,160 @@ fn a_calendar_color_is_read_from_either_namespace_the_apple_one_first() {
     );
 }
 
+/// RFC 4791 §5.3.1 wants every property of a `MKCALENDAR` set or none, so a
+/// 207 refusing one is a calendar the server never created.
+#[test]
+fn a_creation_refused_in_a_multistatus_is_a_failure() {
+    let calendar = CaldavCalendar {
+        id: "work".into(),
+        display_name: Some("Work".into()),
+        components: ["VTODO".to_string()].into(),
+        ..Default::default()
+    };
+    let create = || caldav_calendar_create(IO, base(), None, UA, "/dav/calendars/", &calendar);
+    let reply = |rows: &str| {
+        multistatus_response(&format!(
+            r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response>
+              <d:href>/dav/calendars/work/</d:href>{rows}
+            </d:response></d:multistatus>"#
+        ))
+    };
+
+    let refused = reply(
+        "<d:propstat><d:prop><c:supported-calendar-component-set/></d:prop>\
+           <d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat>\
+         <d:propstat><d:prop><d:displayname/></d:prop>\
+           <d:status>HTTP/1.1 424 Failed Dependency</d:status></d:propstat>",
+    );
+    let (_, ret) = exchange(create(), &refused);
+    let err = ret.expect_err("a refused property passed for a creation");
+    let failures = [
+        WebdavPropFailure {
+            status: 403,
+            property: "supported-calendar-component-set".into(),
+        },
+        WebdavPropFailure {
+            status: 424,
+            property: "displayname".into(),
+        },
+    ];
+    assert!(matches!(&err, WebdavSendError::PropertiesRejected(got) if *got == failures));
+    assert_eq!(
+        err.to_string(),
+        "WebDAV server refused to create with supported-calendar-component-set (403), \
+         displayname (424)"
+    );
+
+    let refused = reply("<d:status>HTTP/1.1 403 Forbidden</d:status>");
+    let (_, ret) = exchange(create(), &refused);
+    let err = ret.expect_err("a refused collection passed for a creation");
+    assert!(matches!(&err, WebdavSendError::MemberFailures(members)
+        if members.len() == 1 && members[0].status == Some(403)));
+
+    let created = reply(
+        "<d:propstat><d:prop><c:supported-calendar-component-set/><d:displayname/></d:prop>\
+           <d:status>HTTP/1.1 200 OK</d:status></d:propstat>",
+    );
+    let (_, ret) = exchange(create(), &created);
+    ret.unwrap();
+}
+
+/// The owner, the privileges and the types of a listed calendar are what its
+/// server said, nothing and an empty answer told apart.
+#[test]
+fn a_listed_calendar_tells_its_owner_its_privileges_and_its_types() {
+    let list = caldav_calendar_list(IO, base(), None, UA, "/dav/calendars/");
+    let row = |id: &str, types: &str, props: &str, refused: &str| {
+        format!(
+            "<d:response><d:href>/dav/calendars/{id}/</d:href>\
+             <d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/>{types}\
+             </d:resourcetype>{props}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>\
+             {refused}</d:response>"
+        )
+    };
+    let refused = "<d:propstat><d:prop><d:owner/></d:prop>\
+        <d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat>\
+        <d:propstat><d:prop><d:current-user-privilege-set/></d:prop>\
+        <d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>";
+    let rows = [
+        row(
+            "a-shared",
+            "<cs:shared/>",
+            "<d:owner><d:href> /principals/bob/ </d:href></d:owner>\
+             <d:current-user-privilege-set>\
+             <d:privilege><d:read/></d:privilege>\
+             <d:privilege><d:write-properties/><c:read-free-busy/></d:privilege>\
+             <d:privilege/>\
+             </d:current-user-privilege-set>",
+            "",
+        ),
+        row(
+            "b-empty",
+            "",
+            "<d:owner/><d:current-user-privilege-set/>",
+            "",
+        ),
+        row(
+            "c-nobody",
+            "",
+            "<d:owner><d:unauthenticated/></d:owner>",
+            "",
+        ),
+        row("d-refused", "", "", refused),
+        row("e-silent", "", "", ""),
+    ];
+    let xml = format!(
+        r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"
+            xmlns:cs="http://calendarserver.org/ns/">{}</d:multistatus>"#,
+        rows.concat()
+    );
+
+    let (request, ret) = exchange(list, &multistatus_response(&xml));
+    assert!(request.contains("<d:owner/>"));
+    assert!(request.contains("<d:current-user-privilege-set/>"));
+
+    let set =
+        |names: &[&str]| -> BTreeSet<String> { names.iter().map(ToString::to_string).collect() };
+    let plain = set(&["calendar", "collection"]);
+    let facts: Vec<_> = ret
+        .unwrap()
+        .into_iter()
+        .map(|calendar| {
+            (
+                calendar.id,
+                calendar.owner,
+                calendar.privileges,
+                calendar.types,
+            )
+        })
+        .collect();
+    assert_eq!(
+        facts,
+        [
+            (
+                "a-shared".to_string(),
+                Some("/principals/bob/".to_string()),
+                Some(set(&["read", "read-free-busy", "write-properties"])),
+                set(&["calendar", "collection", "shared"]),
+            ),
+            (
+                "b-empty".to_string(),
+                Some(String::new()),
+                Some(set(&[])),
+                plain.clone()
+            ),
+            (
+                "c-nobody".to_string(),
+                Some(String::new()),
+                None,
+                plain.clone()
+            ),
+            ("d-refused".to_string(), None, None, plain.clone()),
+            ("e-silent".to_string(), None, None, plain),
+        ]
+    );
+}
+
 #[test]
 fn delete_calendar_targets_the_collection() {
     let delete = caldav_calendar_delete(IO, base(), None, UA, "/dav/calendars/", "work");

@@ -22,9 +22,9 @@ use alloc::{collections::BTreeSet, format, string::String, vec::Vec};
 use serde::{Deserialize, Serialize};
 
 use crate::rfc4918::{
-    DISPLAYNAME, GETCTAG, RESOURCETYPE, SUPPORTED_REPORT_SET, SYNC_TOKEN, WebdavNamespace,
-    WebdavPropValue, WebdavProperty, collection_path, escape_text, prop_set_body,
-    report_query_body,
+    CURRENT_USER_PRIVILEGE_SET, DISPLAYNAME, GETCTAG, OWNER, RESOURCETYPE, SUPPORTED_REPORT_SET,
+    SYNC_TOKEN, WebdavNamespace, WebdavPropValue, WebdavProperty, collection_path, escape_text,
+    prop_set_body, report_query_body,
 };
 
 /// CalDAV namespace (RFC 4791 §4).
@@ -111,6 +111,8 @@ pub const LIST_PROPS: &[WebdavProperty] = &[
     SYNC_TOKEN,
     SUPPORTED_REPORT_SET,
     CALENDAR_TIMEZONE,
+    OWNER,
+    CURRENT_USER_PRIVILEGE_SET,
 ];
 
 /// A CalDAV calendar collection (RFC 4791 §4).
@@ -158,6 +160,27 @@ pub struct CaldavCalendar {
     ///
     /// [`WebdavSyncCollectionOptions::fallback`]: crate::rfc6578::sync_collection::WebdavSyncCollectionOptions::fallback
     pub supported_reports: BTreeSet<String>,
+    /// The `<href>` of the principal owning the collection (RFC 3744 §5.1),
+    /// as the server spelled it: [`None`] when it did not say, refused to or
+    /// does not know the property, an empty string when it answered an owner
+    /// naming nobody.
+    ///
+    /// A fact, not a right: some servers name the signed-in user on a
+    /// calendar shared with them, which [`types`](Self::types) may tell.
+    pub owner: Option<String>,
+    /// Privileges the signed-in user holds on the collection (RFC 3744 §5.4),
+    /// by local name, e.g. `read`, `write`, `write-properties`, `unbind`:
+    /// [`None`] when the server did not say, empty when it granted nothing.
+    ///
+    /// An aggregate may come without the privileges it contains: `all` or
+    /// `write` alone grants `write-properties` too (RFC 3744 §3).
+    pub privileges: Option<BTreeSet<String>>,
+    /// Types of the collection (RFC 4918 §15.9), by local name: `collection`
+    /// and `calendar`, and on a server sharing calendars the CalendarServer
+    /// `shared-owner` on one its user shares and `shared` on one shared with
+    /// them.
+    #[serde(default)]
+    pub types: BTreeSet<String>,
 }
 
 /// A partial update over a [`CaldavCalendar`]'s properties.

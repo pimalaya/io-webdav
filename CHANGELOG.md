@@ -28,6 +28,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- **BREAKING**: Added `owner`, `privileges` and `types` to `rfc4791::calendar::CaldavCalendar`, read by the calendar listing: the href of the owning principal (`DAV:owner`, RFC 3744 §5.1), the privileges of the signed-in user (`DAV:current-user-privilege-set`, RFC 3744 §5.4) and the collection's types (`DAV:resourcetype`), by local name. The first two are `None` when the server did not say or refused to, and empty when it answered an empty property. A literal building a `CaldavCalendar` without `..Default::default()` names them.
+- Added `rfc4918::OWNER` and `rfc4918::CURRENT_USER_PRIVILEGE_SET`.
 - Added io-pim's sync to `pim::carddav::CarddavPimConfig` and `pim::caldav::CaldavPimConfig` (`PimSync`): a collection listed by `sync-collection`, one report a page, or by `PROPFIND` where the server runs none, and its bodies read by multiget.
 - Added `pim::WebdavPimRoot::Base`, a context root the home set is discovered from with no well-known URI probed, and `pim::WebdavPimAuth::Header`, a secret that is the whole `Authorization` value.
 - Added the `pim` feature (io-pim and io-random, not on by default), CardDAV as a backend of io-pim: `pim::carddav::CarddavPimConfig` lists, creates, updates and deletes address books, and lists, reads, adds, updates and deletes cards, on the `WebdavSession` its caller lends. It opens that session from a server, whose home set it discovers (`WebdavPimRoot::Server`), or from the home set itself (`WebdavPimRoot::Home`), authenticated as `WebdavPimAuth` says. `carddav_addressbook_id_check`, `carddav_addressbook_name_check` and `carddav_card_id_check` refuse before connecting an id that names no resource. For a command the caller runs itself on the session, `CarddavPimConfig::error` gives its error, `error_code` its code alone and `unreadable_error` the error of a card a multistatus lists without its data.
@@ -36,6 +38,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- **BREAKING**: Fixed `caldav_calendar_create` taking for a creation a 207 refusing one of its properties, which created nothing (RFC 4791 §5.3.1): it fails with the new `WebdavSendError::PropertiesRejected`, naming each property and its status, or with `MemberFailures` when the 207 refuses the collection itself.
 - Fixed the URLs errors and log lines print, shown through io-http's `HttpUrlLog` (the userinfo marked, the query values redacted, no fragment) where a server's URL or href could carry a password or a token: the `UnexpectedRedirect` of `WebdavSendError` and `WebdavFollowRedirectsError` and the `DiscoveryRelocated` of `WebdavClientError` in their message and their `Debug`, the href of `WebdavMemberFailure` (so of `WebdavSendError::MemberFailures`) and of `WebdavMultistatusParseError::InvalidProps` in their `Display` and their `Debug` (under the `client` feature, which brings io-http), and the hrefs the collection listings and the enumeration trace. The fields keep the full value. The `Debug` of `WebdavSession` shows its URLs the same way and the credential redacted.
 
 ### Security
